@@ -1,0 +1,77 @@
+#!/bin/sh
+# phy 注册时触发。不调用 wifi config，从源头不再追加 radio / 默认 AP。
+# 现有 radio 用网卡自身 MAC 当锚点；USB 重枚举不影响 MAC。
+# 不改用户配置：mode=sta 段内容原样保留，只统一指向保留的 radio。
+
+[ "$ACTION" = "add" ] || exit 0
+[ -f /etc/board.json ] || exit 0
+
+UCI=$(command -v uci 2>/dev/null)
+[ -n "$UCI" ] || UCI=/sbin/uci
+[ -x "$UCI" ] || exit 0
+
+MAC=""
+for f in /sys/class/ieee80211/phy*/macaddress; do
+    [ -r "$f" ] || continue
+    m=$(cat "$f" 2>/dev/null)
+    [ -n "$m" ] && { MAC=$m; break; }
+done
+
+P=""
+for d in /sys/class/ieee80211/phy*/device; do
+    [ -e "$d" ] || continue
+    P=$(readlink -f "$d" 2>/dev/null | sed 's|^/sys/devices/||')
+    [ -n "$P" ] && break
+done
+
+has_dev=no
+"$UCI" -q show wireless 2>/dev/null | grep -q '=wifi-device' && has_dev=yes
+
+# 初次开机：一条 radio、零 wifi-iface
+if [ "$has_dev" = no ]; then
+    "$UCI" -q set wireless.radio0=wifi-device
+    "$UCI" -q set wireless.radio0.type=mac80211
+    "$UCI" -q set wireless.radio0.band=2g
+    "$UCI" -q set wireless.radio0.channel=1
+    "$UCI" -q set wireless.radio0.htmode=HT20
+    "$UCI" -q set wireless.radio0.country=CN
+    [ -n "$MAC" ] && "$UCI" -q set wireless.radio0.macaddr="$MAC"
+    [ -n "$P" ]   && "$UCI" -q set wireless.radio0.path="$P"
+    "$UCI" -q commit wireless
+    exit 0
+fi
+
+# 已有配置：多条 radio 只留一条，MAC + 当次真实 path 双锚点
+keep=""
+for s in $("$UCI" -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
+    if [ -z "$keep" ]; then
+        keep=$s
+    else
+        "$UCI" -q delete "wireless.$s" 2>/dev/null || :
+    fi
+done
+[ -n "$keep" ] || exit 0
+
+[ -n "$MAC" ] && "$UCI" -q set "wireless.$keep.macaddr=$MAC"
+[ -n "$P" ]   && "$UCI" -q set "wireless.$keep.path=$P"
+
+# 删掉 mode=ap 的模板段（灰的 Kwrt Master），sta 段一个字不动
+i=0
+while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+    m=$("$UCI" -q get "wireless.@wifi-iface[$i].mode" 2>/dev/null)
+    if [ "$m" = ap ]; then
+        "$UCI" -q delete "wireless.@wifi-iface[$i]" 2>/dev/null || break
+    else
+        i=$((i + 1))
+    fi
+done
+
+# 剩下的 iface 统一指到保留的 radio
+i=0
+while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+    "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
+    i=$((i + 1))
+done
+
+"$UCI" -q commit wireless 2>/dev/null || :
+exit 0
