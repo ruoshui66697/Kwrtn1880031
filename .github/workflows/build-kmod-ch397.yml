@@ -31,7 +31,7 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
 
-      - name: 装载 settings.ini
+      - name: 装载 settings.ini 并精简无关步骤
         run: |
           source "$GITHUB_WORKSPACE/devices/common/settings.ini"
           if [ -f "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/settings.ini" ]; then
@@ -43,6 +43,7 @@ jobs:
           echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
           sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_KIDDIN9 }}" "$GITHUB_WORKSPACE/devices/common/diy.sh"
           sed -i "1a TARGET=sunxi_cortexa7" "$GITHUB_WORKSPACE/devices/common/diy.sh"
+          sed -i -e 's|^\./scripts/feeds |#&|' -e 's|^git_clone_path openwrt-25.12|#&|' "$GITHUB_WORKSPACE/devices/common/diy.sh"
 
       - name: Clone source code
         run: |
@@ -137,11 +138,23 @@ jobs:
           make defconfig
           grep -E '^CONFIG_PACKAGE_kmod-ch397=' .config
 
+      - name: 恢复工具链缓存
+        id: cache
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          ccache: 'false'
+          mixkey: sunxi_cortexa7
+          clean: 'false'
+          skip_saving: 'true'
+          prefix: ${{ github.workspace }}/openwrt
+
       - name: 编译内核与 kmod-ch397
         run: |
           cd openwrt
           echo "$(($(nproc)+1)) thread compile"
-          make -j$(($(nproc)+1)) toolchain/compile V=s
+          if [ "${{ steps.cache.outputs.hit }}" != "1" ]; then
+            make -j$(($(nproc)+1)) toolchain/compile V=s
+          fi
           make -j$(($(nproc)+1)) target/linux/compile V=s
           make -j$(($(nproc)+1)) package/kernel/ch397/compile V=s
           make package/kernel/ch397/install V=s
