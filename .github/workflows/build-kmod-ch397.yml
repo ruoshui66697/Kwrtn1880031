@@ -1,0 +1,87 @@
+name: 单独编译 kmod-ch397
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: '出固件那份 .config 在仓库里的路径'
+        required: true
+        default: '.config'
+      source_repo:
+        description: '本仓库不是 OpenWrt 源码树时，填出固件那次的源码仓库 URL（留空=本仓库就是）'
+        required: false
+        default: ''
+      source_branch:
+        description: '源码分支（source_repo 非空时生效）'
+        required: false
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gettext git libncurses5-dev libssl-dev python3 python3-distutils \
+            rsync unzip zlib1g-dev file wget zstd
+
+      - name: 定位源码树并注入包
+        env:
+          SRCREPO: ${{ inputs.source_repo }}
+          SRCBRANCH: ${{ inputs.source_branch }}
+        run: |
+          if [ -n "$SRCREPO" ]; then
+            git clone --depth 1 -b "$SRCBRANCH" "$SRCREPO" owrt
+            ROOT=owrt
+            mkdir -p "$ROOT/package/kernel/ch397"
+            cp -a "$GITHUB_WORKSPACE/package/kernel/ch397/." "$ROOT/package/kernel/ch397/"
+          else
+            ROOT=.
+          fi
+          [ -f "$ROOT/include/kernel.mk" ] || { echo "没找到 OpenWrt 源码树，请填 source_repo"; exit 1; }
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: 恢复出固件那次的 .config
+        env:
+          CFG: ${{ inputs.config_file }}
+        run: |
+          ROOT="${{ env.ROOT }}"
+          SRC="$GITHUB_WORKSPACE/$CFG"
+          if [ ! -f "$SRC" ]; then
+            echo "找不到 $CFG，请把出固件那次的 .config 提交到仓库"
+            exit 1
+          fi
+          grep -E '^CONFIG_(TARGET|LINUX|KERNEL)' "$SRC" | head -20
+          [ "$SRC" = "$ROOT/.config" ] || cp "$SRC" "$ROOT/.config"
+
+      - name: 勾上包并生成配置
+        run: |
+          cd "${{ env.ROOT }}"
+          make defconfig
+          sed -i 's/^# CONFIG_PACKAGE_kmod-ch397 is not set/CONFIG_PACKAGE_kmod-ch397=m/' .config
+          grep -q '^CONFIG_PACKAGE_kmod-ch397=m' .config || echo 'CONFIG_PACKAGE_kmod-ch397=m' >> .config
+          make defconfig
+
+      - name: 编译
+        run: |
+          cd "${{ env.ROOT }}"
+          make target/linux/compile V=s -j$(nproc)
+          make package/kernel/ch397/install V=s -j$(nproc)
+
+      - name: 收集产物
+        run: |
+          ROOT="${{ env.ROOT }}"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find "$ROOT/bin" -type f \( -iname '*ch397*.ipk' -o -iname '*ch397*.apk' -o -name 'ch397.ko' \) \
+            -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          ls -la "$GITHUB_WORKSPACE/out"
+          [ -n "$(ls -A "$GITHUB_WORKSPACE/out")" ] || { echo "没编出安装包"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmod-ch397
+          path: out/
