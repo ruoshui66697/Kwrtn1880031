@@ -5,15 +5,13 @@ PKG_NAME:=ch397
 PKG_VERSION:=1.5
 PKG_RELEASE:=1
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/WCHSoftGroup/ch397_linux.git
-PKG_SOURCE_DATE:=2025-04-30
-PKG_SOURCE_VERSION:=3f2cf6fd53330d8a3d9c9cb52afcebe5d4533437
-PKG_MIRROR_HASH:=skip
-
-
+PKG_SOURCE:=3f2cf6fd53330d8a3d9c9cb52afcebe5d4533437.tar.gz
+PKG_SOURCE_URL:=https://github.com/WCHSoftGroup/ch397_linux/archive/
+PKG_HASH:=skip
 
 include $(INCLUDE_DIR)/package.mk
+
+PKG_UNPACK:=mkdir -p $(PKG_BUILD_DIR); $(HOST_TAR) -C $(PKG_BUILD_DIR) --strip-components=1 -xzf $(DL_DIR)/$(PKG_SOURCE)
 
 define KernelPackage/ch397
   SUBMENU:=USB Support
