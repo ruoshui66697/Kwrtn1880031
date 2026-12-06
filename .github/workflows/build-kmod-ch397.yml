@@ -67,6 +67,12 @@ jobs:
             cd openwrt && git checkout "$BRANCH" && cd ..
           fi
 
+      - name: 钉死内核版本为 6.12.118
+        run: |
+          printf '%s\n' 'LINUX_VERSION-6.12 = .118' 'LINUX_KERNEL_HASH-6.12.118 = 08308460320e852ac0745b2be3c7ae1cd81bdad713506ed7d817ba1ec9e1a5a5' > openwrt/target/linux/generic/kernel-6.12
+          grep -q 'LINUX_VERSION-6.12 = .118' openwrt/target/linux/generic/kernel-6.12 || { echo "钉版本失败"; exit 1; }
+          echo "已钉死:"; cat openwrt/target/linux/generic/kernel-6.12
+
       - name: Free up disk space
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -148,6 +154,8 @@ jobs:
       - name: 编译内核与 kmod-ch397
         run: |
           cd openwrt
+          grep -E '^LINUX_VERSION-6.12' target/linux/generic/kernel-6.12
+          rm -rf build_dir/linux-*/linux-6.12.120 2>/dev/null || true
           echo "$(($(nproc)+1)) thread compile"
           if [ "${{ steps.cache.outputs.hit }}" != "1" ]; then
             make -j$(($(nproc)+1)) toolchain/compile V=s
@@ -158,10 +166,10 @@ jobs:
       - name: 收集产物
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
-          find openwrt/bin -type f -iname '*ch397*' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          find openwrt/bin -type f -iname '*ch397*.ipk' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
           find openwrt/build_dir -type f -name 'ch397.ko' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
           ls -la "$GITHUB_WORKSPACE/out"
-          [ -n "$(ls -A "$GITHUB_WORKSPACE/out")" ] || { echo "没编出安装包"; exit 1; }
+          [ -n "$(find "$GITHUB_WORKSPACE/out" -iname '*.ipk' -print -quit)" ] || { echo "没编出 IPK，整个任务判失败"; exit 1; }
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
