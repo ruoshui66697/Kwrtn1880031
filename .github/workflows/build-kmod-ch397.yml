@@ -97,7 +97,7 @@ jobs:
             fi
             git sparse-checkout init --cone
             git sparse-checkout set $@
-            [[ "$mv" != "mv" ]] && cp -rn ./* $rootdir/ || mv -n $@/* $rootdir/$@/
+            [[ "$mv" != "mv" ]] && cp -r --update=none ./* $rootdir/ || mv --update=none $@/* $rootdir/$@/
             cd $rootdir
           }
           export -f git_clone_path
@@ -125,12 +125,9 @@ jobs:
       - name: Apply patches
         run: |
           cd openwrt
-          cp -rn devices/common/patches devices/sunxi_cortexa7/
-          if [ -n "$(ls -A devices/sunxi_cortexa7/*.bin.patch 2>/dev/null)" ]; then
-            git apply devices/sunxi_cortexa7/patches/*.bin.patch
-          fi
-          find "devices/sunxi_cortexa7/patches" -maxdepth 1 -type f -name '*.revert.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -R --no-backup-if-mismatch -p1 -F 1 -i '%'"
-          find "devices/sunxi_cortexa7/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' ! -name '*.bin.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '%'"
+          for p in kernel-defaults.patch disable-seccomp-ujail.patch LINUX_VERSION.patch; do
+            patch -d './' --batch --no-backup-if-mismatch -p1 -F 1 -i "devices/common/patches/$p" || exit 1
+          done
 
       - name: Defconfig
         run: |
