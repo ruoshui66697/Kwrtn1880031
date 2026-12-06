@@ -154,7 +154,6 @@ jobs:
           fi
           make -j$(($(nproc)+1)) target/linux/compile V=s
           make -j$(($(nproc)+1)) package/kernel/ch397/compile V=s
-          make package/kernel/ch397/install V=s
 
       - name: 收集产物
         run: |
