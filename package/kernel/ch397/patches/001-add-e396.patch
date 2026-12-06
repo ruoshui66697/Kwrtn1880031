@@ -1,0 +1,17 @@
+--- a/driver/ch397.c
++++ b/driver/ch397.c
+@@ -1090,6 +1090,14 @@
+ 
+ static const struct usb_device_id ch397_ids[] = {
+ 	{
++		USB_DEVICE_INTERFACE_CLASS(0x1a86, 0xe396, USB_CLASS_VENDOR_SPEC), /* e396 vendor mode */
++		.driver_info = (unsigned long)&ch397_info,
++	},
++	{
++		USB_DEVICE(0x1a86, 0xe396), /* e396 CDC-ECM mode, triggers switch to cfg 1 */
++		.driver_info = (unsigned long)&ch397_info,
++	},
++	{
+ 		USB_DEVICE_INTERFACE_CLASS(0x1a86, 0x5397, USB_CLASS_VENDOR_SPEC), /* ch397 chip */
+ 		.driver_info = (unsigned long)&ch397_info,
+ 	},
