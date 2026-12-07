@@ -1,12 +1,69 @@
 #!/bin/sh
-uci set luci.main.mediaurlbase='/luci-static/vantage'
-uci commit luci
+# 99-custom-ui -- LuCI 默认落地页统一到「仪表盘」
+# 位置: devices/sunxi_cortexa7/files/etc/uci-defaults/99-custom-ui
+# 经 files/ 机制铺进固件，首次开机由 boot 执行一次后自删；
+# 改动落在 /www /usr /etc/config（都在 75_ubi_overlay 覆盖内），冷启保留。
+#
+# 2026-12-07 修复「重启后首次登录进概况、退出再登才进仪表盘」：
+#   旧三件（主题 / index.html / controller）板上实证已生效，逐字保留；
+#   只补「裸根 firstchild 落点」这一处，不碰登录模板、不碰浏览器地址。
+#   根因见第 4 段注释。
 
-# 敲 IP 进的首页
-sed -i 's#URL=/cgi-bin/luci#URL=/cgi-bin/luci/admin/status/dashboard#' /www/index.html
+# ---- 1) 主题 ---------------------------------------------------------
+uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+uci -q commit luci
 
-# 登录落地页 + 「首页」按钮：与板上验证同款，只动 controller
-grep -rl 'overview' /usr/lib/lua/luci/controller /usr/share/ucode/luci/controller 2>/dev/null | xargs -r sed -i 's/overview/dashboard/g'
+# ---- 2) 敲 IP 进的首页 ------------------------------------------------
+# 幂等：重复执行不会把 dashboard 路径叠两遍
+if [ -f /www/index.html ]; then
+    grep -q 'URL=/cgi-bin/luci/admin/status/dashboard' /www/index.html || \
+        sed -i 's#URL=/cgi-bin/luci#URL=/cgi-bin/luci/admin/status/dashboard#' /www/index.html
+fi
 
+# ---- 3) controller 里 overview -> dashboard --------------------------
+# 板上旧版同款，逐字保留（退出再登已是仪表盘，这套行为不动它）
+# 幂等：没有 overview 了就不会再改
+for d in /usr/lib/lua/luci/controller /usr/share/ucode/luci/controller; do
+    [ -d "$d" ] || continue
+    grep -rl 'overview' "$d" 2>/dev/null | xargs -r sed -i 's/overview/dashboard/g'
+done
+
+# ---- 4) 钉死「裸根 firstchild」的落点（本次新增，唯一修缺口处） ------
+# 机制：admin 是 firstchild recurse，最小 order 子节点是 admin/status(10)；
+# status 层里 overview(luci-mod-status.json) 与 dashboard(zz-luci-app-vantage.json)
+# 都是 order 1，菜单文件按名遍历 l < z，overview 先占候选 -> 裸根落概况。
+# 凡是「访问裸根 /cgi-bin/luci」的入口（重启首次登录、退出再登）都走这条链。
+#
+# 两道一起下，覆盖 dispatcher 读不读 preferred 的两种实现，互不冲突：
+#   a) luci-base.json：admin/status 的 preferred "overview" -> "dashboard"
+#      （若该版读 preferred，直接指过去；不读也不影响，schema 忽略）
+#   b) luci-mod-status.json：给 overview 节点加 "firstchild_ineligible": true
+#      （dispatcher 原生字段，resolve_firstchild 会跳过它）
+#      概况页仍留在菜单、能点、不改名、不 404，只是不再当默认落点；
+#      dashboard 成为唯一 order-1 候选，稳赢。
+# 两处都幂等，重跑 / 清配置重跑都不会叠加或改坏 JSON。
+M=/usr/share/luci/menu.d
+
+B="$M/luci-base.json"
+if [ -f "$B" ] && grep -q '"preferred"[[:space:]]*:[[:space:]]*"overview"' "$B"; then
+    sed -i 's#\("preferred"[[:space:]]*:[[:space:]]*\)"overview"#\1"dashboard"#' "$B"
+fi
+
+S="$M/luci-mod-status.json"
+if [ -f "$S" ]; then
+    # 只在 overview 这个块内查，别处若有同名字段不误判
+    if ! sed -n '/"admin\/status\/overview"/,/^        },/p' "$S" \
+            | grep -q 'firstchild_ineligible'; then
+        awk '{
+            print
+            if (!ins && $0 ~ /"admin\/status\/overview"/) {
+                print "                \"firstchild_ineligible\": true,"
+                ins = 1
+            }
+        }' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
+    fi
+fi
+
+# ---- 5) 清 LuCI 菜单 / 模块缓存，让上面改动立刻生效 --------------------
 rm -rf /tmp/luci-* /tmp/ucode* 2>/dev/null
 exit 0
