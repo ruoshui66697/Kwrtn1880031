@@ -1,0 +1,146 @@
+#!/bin/sh
+# install-to-nand
+# Write the firmware payload carried by this SD/USB image into the NAND
+# kernel partition. The payload lives on the boot FAT partition (sda1) as
+# payload.bin; it is read-only from the running system.
+# Never touches: USB/SD partition table, boot.scr, uImage, boot logic, ENV,
+#                dtb partition, 996/998 kernel patches.
+# Usage: install-to-nand
+set -e
+
+MIN_SIZE=$((20 * 1024 * 1024))   # refuse old 5.8 MiB uImage by design
+PAYLOAD_NAME=payload.bin
+
+die() { echo "install-to-nand: $*" >&2; exit 1; }
+
+mtdnum() {
+	awk -v n="$1" '{gsub(/"/,"",$4); if ($4==n) {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd
+}
+
+# 0) This is the ONLY sanctioned way to write NAND, and it must run from
+#    the USB/SD Live boot. On a NAND cold boot the data volume IS the root
+#    (75_ubi_overlay stacked /etc /usr /www ... on it), so dropping it would
+#    be pulling the floor out from under yourself (ubirmvol -> -16 EBUSY).
+grep -q 'root=/dev/' /proc/cmdline || \
+	die "run this from the USB/SD Live boot (NAND cold boot uses the data volume as its root)"
+
+# 1) cmdline partitions must be exactly: dtb / kernel / data
+[ "$(grep -c '^mtd[0-9]' /proc/mtd)" -eq 3 ] || \
+	die "/proc/mtd is not 3 entries (check mtdparts= in bootargs)"
+for p in dtb kernel data; do
+	[ -n "$(mtdnum $p)" ] || die "partition '$p' missing"
+done
+
+# 2) Locate payload.bin on the boot medium. Deliberately NEVER look at
+#    uImage: that is the small split kernel and must not be flashed.
+find_payload() {
+	for d in /mnt/sda1 /mnt/usb /boot /media/* /mnt/* /lib/install-to-nand; do
+		if [ -s "$d/$PAYLOAD_NAME" ]; then
+			echo "$d/$PAYLOAD_NAME"
+			return 0
+		fi
+	done
+	mp=/mnt/install-payload
+	mkdir -p "$mp"
+	if mount -o ro /dev/sda1 "$mp" 2>/dev/null; then
+		if [ -s "$mp/$PAYLOAD_NAME" ]; then
+			echo "$mp/$PAYLOAD_NAME"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+IMG=$(find_payload) || \
+	die "$PAYLOAD_NAME not found on boot medium (sda1); image not built with payload yet"
+
+SIZE=$(stat -c %s "$IMG")
+[ "$SIZE" -gt "$MIN_SIZE" ] || \
+	die "payload too small ($SIZE B < $MIN_SIZE B), refuse (will not flash uImage)"
+echo "install-to-nand: payload $IMG ($SIZE B)"
+
+# 3) Optional checksum
+if [ -f "$(dirname "$IMG")/payload.sha256" ]; then
+	( cd "$(dirname "$IMG")" && sha256sum -c payload.sha256 ) || \
+		die "sha256 mismatch"
+fi
+
+# 4) Write kernel partition by label; erase only the blocks the image needs.
+#    nandwrite goes through the MTD layer (HW ECC fills OOB); tail pages
+#    stay 0xff because flash_erase covers whole eraseblocks.
+KN=$(mtdnum kernel)
+KDEV=/dev/mtd$KN
+ERASE=$(cat /sys/class/mtd/mtd$KN/erasesize)
+BLOCKS=$(( (SIZE + ERASE - 1) / ERASE ))
+echo "install-to-nand: writing $KDEV ($BLOCKS eraseblocks)"
+flash_erase -q "$KDEV" 0 "$BLOCKS" || die "flash_erase failed"
+nandwrite -p -s 0 "$KDEV" "$IMG" || die "nandwrite failed"
+sync
+# 5) data partition: ALWAYS start from a fresh volume on every install.
+#    Old upper/ (packages, root password, uci config, plugin data) from a
+#    previous firmware must NOT be inherited by the new one -- that is what
+#    caused "old data read back and errors". Rule:
+#      reboot          -> data survives (persistent)
+#      install-to-nand -> factory-clean slate (old data all gone)
+#
+#    Live boot: 75_ubi_overlay detached the kernel's auto-attached UBI
+#    device in preinit_essential, so the NAND volume is NOT our root here
+#    and ubirmvol no longer returns -16. We attach the data partition
+#    EXPLICITLY (the only place a Live boot touches NAND data), drop every
+#    old volume and create a new empty rootfs_data.
+#      - Already a valid UBI device: drop volumes (fast, seconds).
+#      - Blank (0xff) partition with no EC/VID headers: format ONCE, then
+#        attach. This is the only case that scans all PEBs (~80 s).
+#      - Unexpected holder: fall back to detach + format, never leave a
+#        mixed old/new state.
+#    dtb / kernel partitions are NEVER formatted here.
+DN=$(mtdnum data)
+DDEV=/dev/mtd$DN
+
+# automount/ubihealthd may have re-attached a volume and mounted it under
+# /mnt. Drop those mounts only; never umount / or /overlay (that is the
+# card's f2fs root on a Live boot).
+/etc/init.d/ubihealthd stop 2>/dev/null || :
+for mp in $(awk '$1 ~ /^\/dev\/ubi[0-9]+_/ {print $2}' /proc/mounts); do
+	case "$mp" in
+		/|/overlay) : ;;
+		*) umount "$mp" 2>/dev/null || : ;;
+	esac
+done
+
+# Bring up the UBI device explicitly.
+if [ ! -e /dev/ubi0 ]; then
+	if ! ubiattach -m "$DN" 2>/dev/null; then
+		echo "install-to-nand: $DDEV blank, ubiformat (data only)"
+		ubiformat -y "$DDEV" || die "ubiformat failed"
+		ubiattach -m "$DN" || die "ubiattach failed after ubiformat (MLC check patched?)"
+	fi
+fi
+
+# Drop all old volumes. UBI un-maps/erases their PEBs, so no stale file is
+# ever visible to the next boot.
+dropped=0
+forced=0
+for v in /dev/ubi0_*; do
+	[ -e "$v" ] || continue
+	vid=${v##*ubi0_}
+	if ! ubirmvol /dev/ubi0 -n "$vid" 2>/dev/null; then
+		# Unexpected holder (e.g. an automount that raced us). Rather than
+		# fail and leave a mixed old/new state, detach + reformat data.
+		echo "install-to-nand: volume $vid busy -> force factory reset of $DDEV"
+		ubidetach -d 0 2>/dev/null || :
+		ubiformat -y "$DDEV" || \
+			die "ubiformat (forced) failed; is the NAND volume mounted as /? boot from USB/SD instead"
+		ubiattach -m "$DN" || die "ubiattach (forced) failed"
+		forced=1
+		break
+	fi
+	dropped=1
+done
+[ "$dropped" = 1 ] && [ "$forced" = 0 ] && \
+	echo "install-to-nand: old data volume(s) dropped -> factory-clean"
+
+ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
+sync
+
+echo "install-to-nand: DONE. Power off, remove USB, cold-boot from NAND."

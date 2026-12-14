@@ -1,0 +1,54 @@
+#!/bin/sh
+# 开机早期收敛 /etc/config/wireless 里遗留的历史段。
+# 只读配置文本，不读 USB、不读 MAC、不调用 wifi config。
+# mode=sta 段内容原样保留，只统一指向保留的 radio。
+# phy 注册时的 10-wifi-detect 负责补 macaddr/path 锚点与堵住新增。
+
+boot_wireless_converge() {
+    local UCI keep s m i
+
+    UCI=/sbin/uci
+    [ -x "$UCI" ] || return 0
+    [ -f /etc/config/wireless ] || return 0
+
+    "$UCI" -q show wireless 2>/dev/null | grep -q '=wifi-device' || return 0
+
+    keep=
+    for s in $("$UCI" -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+        if [ -z "$keep" ]; then
+            keep=$s
+        else
+            "$UCI" -q delete "wireless.$s" 2>/dev/null || :
+        fi
+    done
+    [ -n "$keep" ] || return 0
+
+    case "$keep" in
+        @*)
+            if "$UCI" -q rename "wireless.$keep=radio0" 2>/dev/null; then
+                keep=radio0
+            fi
+            ;;
+    esac
+
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        m=$("$UCI" -q get "wireless.@wifi-iface[$i].mode" 2>/dev/null)
+        if [ "$m" = "ap" ]; then
+            "$UCI" -q delete "wireless.@wifi-iface[$i]" 2>/dev/null || break
+        else
+            i=$((i + 1))
+        fi
+    done
+
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
+        i=$((i + 1))
+    done
+
+    "$UCI" -q commit wireless 2>/dev/null || :
+    return 0
+}
+
+boot_hook_add preinit_main boot_wireless_converge

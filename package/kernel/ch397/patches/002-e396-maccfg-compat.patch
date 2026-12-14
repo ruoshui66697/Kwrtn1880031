@@ -1,0 +1,37 @@
+--- a/driver/ch397.c
++++ b/driver/ch397.c
+@@ -159,6 +159,16 @@
+ 	struct ch397_rx_fixup_info rx_fixup_info;
+ };
+ 
++/* 1a86:e396 ships with a CDC-ECM-first firmware that does not implement
++ * the dedicated CH397_WR_ETH_MACCFG (0x1E) command introduced for newer
++ * firmwares.  Keep the legacy register-write path for this PID only;
++ * officially supported 0x5394-0x5397 are untouched. */
++static inline bool ch397_is_e396(struct usbnet *dev)
++{
++	return le16_to_cpu(dev->udev->descriptor.idVendor) == 0x1a86 &&
++	       le16_to_cpu(dev->udev->descriptor.idProduct) == 0xe396;
++}
++
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 8, 0))
+ 
+ static int __usbnet_read_cmd(struct usbnet *dev, u8 cmd, u8 reqtype, u16 value, u16 index, void *data, u16 size)
+@@ -676,7 +686,7 @@
+ 				dp->presvd_mac_cfg |= CH397_RX_CTRL_EN | CH397_TX_CTRL_EN;
+ 		}
+ 
+-		if (dp->chip_info.fwver >= 0x37) {
++		if (dp->chip_info.fwver >= 0x37 && !ch397_is_e396(dp->dev)) {
+ 			err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, dp->presvd_mac_cfg, 0, NULL);
+ 			if (err < 0) {
+ 				netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);
+@@ -1041,7 +1051,7 @@
+ 
+ 	value |= CH397_FLOWCTRL_EN;
+ 
+-	if (dp->chip_info.fwver >= 0x37) {
++	if (dp->chip_info.fwver >= 0x37 && !ch397_is_e396(dp->dev)) {
+ 		err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, value, 0, NULL);
+ 		if (err < 0) {
+ 			netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);

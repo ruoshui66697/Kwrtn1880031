@@ -1,0 +1,160 @@
+name: 单独编译 kmod-ch397
+
+on:
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout 本仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 初始化环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk \
+          gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+          python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
+          llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils ccache rename \
+          libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "Asia/Shanghai"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+
+      - name: 装载 settings.ini 并精简无关步骤
+        run: |
+          source "$GITHUB_WORKSPACE/devices/common/settings.ini"
+          if [ -f "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/settings.ini" ]; then
+            source "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/settings.ini"
+          fi
+          echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
+          echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
+          echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
+          echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+          sed -i "1a REPO_TOKEN=${{ secrets.TOKEN_KIDDIN9 }}" "$GITHUB_WORKSPACE/devices/common/diy.sh"
+          sed -i "1a TARGET=sunxi_cortexa7" "$GITHUB_WORKSPACE/devices/common/diy.sh"
+          sed -i -e 's|^\./scripts/feeds |#&|' -e 's|^git_clone_path openwrt-25.12|#&|' "$GITHUB_WORKSPACE/devices/common/diy.sh"
+
+      - name: Clone source code（整棵树钉死到 6.12.118 那次提交）
+        run: |
+          git clone "$REPO_URL" -b openwrt-25.12 openwrt
+          cd openwrt
+          git checkout 8d054d984a54c9ff4a733b14cd7400742e844b46
+          cd ..
+          grep -E '^LINUX_VERSION-6.12' openwrt/target/linux/generic/kernel-6.12
+          grep -q 'LINUX_VERSION-6.12 = .118' openwrt/target/linux/generic/kernel-6.12 || { echo "源码没钉在 118"; exit 1; }
+          echo "源码已钉死: $(cd openwrt && git rev-parse --short HEAD)"
+
+      - name: Free up disk space
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo mkdir -p -m 777 /mnt/openwrt/build_dir openwrt/staging_dir
+          ln -sf /mnt/openwrt/build_dir openwrt/build_dir
+          sudo ln -sf openwrt/staging_dir /mnt/openwrt/staging_dir
+
+      - name: Load custom configuration
+        run: |
+          function git_clone_path() {
+            trap 'rm -rf "$tmpdir"' EXIT
+            branch="$1" rurl="$2" mv="$3"
+            [[ "$mv" != "mv" ]] && shift 2 || shift 3
+            rootdir="$PWD"
+            tmpdir="$(mktemp -d)" || exit 1
+            if [ ${#branch} -lt 10 ]; then
+              git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+            else
+              git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+              git checkout $branch
+            fi
+            if [ "$?" != 0 ]; then
+              echo "error on $rurl"
+              exit 1
+            fi
+            git sparse-checkout init --cone
+            git sparse-checkout set $@
+            [[ "$mv" != "mv" ]] && cp -r --update=none ./* $rootdir/ || mv --update=none $@/* $rootdir/$@/
+            cd $rootdir
+          }
+          export -f git_clone_path
+          mkdir -p openwrt
+          cp -rf devices/common/. openwrt/
+          cp -rf devices/sunxi_cortexa7/. openwrt/
+          cp -rf devices openwrt/
+          mkdir -p openwrt/package/kernel/ch397
+          cp -rf "$GITHUB_WORKSPACE/package/kernel/ch397/." openwrt/package/kernel/ch397/
+          cd openwrt
+          chmod +x devices/common/$DIY_SH
+          /bin/bash "devices/common/$DIY_SH"
+          cp -f devices/common/$CONFIG_FILE .config
+          if [ -f "devices/sunxi_cortexa7/$CONFIG_FILE" ]; then
+            echo >> .config
+            cat "devices/sunxi_cortexa7/$CONFIG_FILE" >> .config
+          fi
+          if [ -f "devices/sunxi_cortexa7/$DIY_SH" ]; then
+            chmod +x "devices/sunxi_cortexa7/$DIY_SH"
+            /bin/bash "devices/sunxi_cortexa7/$DIY_SH"
+          fi
+          cp -Rf ./diy/* ./ || true
+          echo "CONFIG_PACKAGE_kmod-ch397=m" >> .config
+
+      - name: Apply patches
+        run: |
+          cd openwrt
+          for p in kernel-defaults.patch disable-seccomp-ujail.patch LINUX_VERSION.patch; do
+            patch -d './' --batch --no-backup-if-mismatch -p1 -F 1 -i "devices/common/patches/$p" || exit 1
+          done
+
+      - name: Defconfig
+        run: |
+          cd openwrt
+          make defconfig
+          grep -E '^CONFIG_PACKAGE_kmod-ch397=' .config
+
+      - name: 恢复工具链缓存
+        id: cache
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          ccache: 'false'
+          mixkey: sunxi_cortexa7
+          clean: 'false'
+          skip_saving: 'true'
+          prefix: ${{ github.workspace }}/openwrt
+
+      - name: 编译内核与 kmod-ch397
+        run: |
+          cd openwrt
+          grep -E '^LINUX_VERSION-6.12' target/linux/generic/kernel-6.12
+          rm -rf build_dir/linux-*/linux-6.12.120 2>/dev/null || true
+          echo "$(($(nproc)+1)) thread compile"
+          if [ "${{ steps.cache.outputs.hit }}" != "1" ]; then
+            make -j$(($(nproc)+1)) toolchain/compile V=s
+          fi
+          make -j$(($(nproc)+1)) target/linux/compile V=s
+          make -j$(($(nproc)+1)) package/kernel/ch397/compile V=s
+
+      - name: 收集产物
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find openwrt/bin -type f -iname '*ch397*.ipk' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          find openwrt/build_dir -type f -name 'ch397.ko' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          ls -la "$GITHUB_WORKSPACE/out"
+          [ -n "$(find "$GITHUB_WORKSPACE/out" -iname '*.ipk' -print -quit)" ] || { echo "没编出 IPK，整个任务判失败"; exit 1; }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmod-ch397
+          path: out/

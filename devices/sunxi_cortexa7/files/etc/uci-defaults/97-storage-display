@@ -1,0 +1,171 @@
+#!/bin/sh
+# 97-storage-display —— LuCI「软件包」页磁盘空间改为显示实际在用的可写层
+#
+# 覆盖位置: devices/sunxi_cortexa7/files/etc/uci-defaults/97-storage-display
+# 权限    : 755（diy.sh 的 chmod 循环已补本文件；workflow cp -rf 不保留执行位）
+#
+# ------------------------------------------------------------------
+# 为什么改
+# ------------------------------------------------------------------
+# 装包 / 插件数据 / 下载 / passwd 实际都写进 /overlay/upper/... ：
+#   SD/USB Live（隔离修完后）: /overlay = 卡上 f2fs        ~1.3G
+#   NAND 冷启                : /overlay = ubifs 13.7G
+#
+# 本版 LuCI 是 luci-app-package-manager，文件压成一行，实文：
+#   /www/luci-static/resources/view/package-manager.js
+#   ... .sort(function(a,b){return a.mount>b.mount})[0] || {size:0,free:0};
+# 旧版 luci-app-opkg 的 opkg.js 写法带空格：return a.mount > b.mount
+# 两种 comparator 都把 '/' 排在 '/overlay' 前面，于是 NAND 冷启挑中
+# tmpfs 的 496M，显示和实际用的 13.7G 不符。
+#
+# ------------------------------------------------------------------
+# 怎么改
+# ------------------------------------------------------------------
+# 只把排序改成「/overlay 优先」。列表里没有 /overlay 时 comparator
+# 返回 0、仍取 '/'，等于原行为，不会变差。
+# 两边都指向各自真实在用的盘：Live -> 1.3G，NAND 冷启 -> 13.7G。
+#
+# 不写死 LuCI 版本/主题路径：全 /www 用 -E 正则自定位，有空格/无空格
+# 两种写法一起吃，命中才改。只动软件包页那一类文件，不动概览页
+# 「系统存储」那格（496M 按板上约定保留），不动挂载结构，
+# 不动 75_ubi_overlay / install-to-nand / U-Boot / ENV / dtb。
+#
+# 安全：幂等、改前备份 .orig-a31s、单行替换、失败只记日志不报错。
+# ------------------------------------------------------------------
+#
+# ==================================================================
+# 2026-12-05 追加：首次启动板级默认值（放在本文件开头，独立 MARK）
+#
+# 为什么要塞进 97 而不是新建 uci-defaults 文件：
+#   workflow 的 cp -rf 不保留执行位，新建脚本没有 +x 就根本不会被
+#   /etc/init.d/boot 执行（本文件头部注释已写明这个坑）。97 已由
+#   diy.sh 的 chmod 循环补过 755，所以覆盖它 = 零改动 diy.sh。
+#
+# A) LED 默认关闭：配合 76_boot_defaults 的「启动中 2 秒慢闪」，
+#    让 LED 服务读到 trigger=none/default=0 把灯灭掉 = 启动结束。
+#    只首次写一次，之后网页里改成什么都保留，不覆盖。
+# B) 无线默认：只声明一条 radio、零 wifi-iface（不预绑 SSID / 密码 /
+#    mode / network，也没有 Kwrt Master AP 灰条）。path 用首次开机时
+#    真实 phy 的 sysfs 路径，不写死 usbN，飘号也不失效。
+#    若用户已有 wifi-iface（保留配置重装），本段一个字都不动。
+#
+# 两段各自独立 MARK，放在 /etc 下随 overlay 持久化；清配置后自动重跑。
+# 不碰 DTS、不碰 diy.sh、不碰 U-Boot/ENV、不写 uci-defaults 新文件。
+# ==================================================================
+
+LMARK=/etc/.a31s-led-default.done
+WMARK=/etc/.a31s-wireless-default.done
+
+# ---- A) LED 默认关闭 ---------------------------------------------
+if [ ! -f "$LMARK" ]; then
+    # 只清 sysfs=blue:status 的旧段，别误删别的灯
+    n=0
+    while [ "$n" -lt 8 ]; do
+        [ "$(uci -q get system.@led[0].sysfs 2>/dev/null)" = "blue:status" ] || break
+        uci -q delete system.@led[0] 2>/dev/null || break
+        n=$((n + 1))
+    done
+
+    L=$(uci add system led 2>/dev/null)
+    if [ -n "$L" ]; then
+        uci set system."$L".name='status'       2>/dev/null
+        uci set system."$L".sysfs='blue:status' 2>/dev/null
+        uci set system."$L".trigger='none'      2>/dev/null
+        uci set system."$L".default='0'         2>/dev/null
+        uci commit system 2>/dev/null
+    fi
+    : > "$LMARK"
+fi
+
+# ---- B) 无线默认：一条 radio、零 iface ---------------------------
+if [ ! -f "$WMARK" ]; then
+    P=""
+    n=0
+    while [ "$n" -lt 8 ]; do
+        if [ -e /sys/class/ieee80211/phy0/device ]; then
+            P=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null | \
+                sed 's|^/sys/devices/||')
+            [ -n "$P" ] && break
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+
+    # phy 没等到就不写、不落 MARK，下次启动再试（一次性最多多 8 秒）
+    if [ -n "$P" ]; then
+        if [ -f /etc/config/wireless ] && \
+           grep -q 'config wifi-iface' /etc/config/wireless; then
+            # 用户已有网络配置，绝不覆盖
+            : > "$WMARK"
+        else
+            cat > /etc/config/wireless <<EOF
+# A31s 板级默认：只声明一条 radio，不预置任何 wifi-iface。
+# 不绑定 SSID / 密码 / mode / network；网页扫描加入时才生成 iface。
+# path 取自首次开机的真实 phy，避免写死 usbN 导致飘号后变灰条。
+config wifi-device 'radio0'
+    option type 'mac80211'
+    option band '2g'
+    option channel '1'
+    option htmode 'HT20'
+    option country 'CN'
+    option path '$P'
+EOF
+            : > "$WMARK"
+        fi
+    fi
+fi
+
+# ==================================================================
+# 以下为原有「软件包页磁盘显示」逻辑，逐字未动
+# ==================================================================
+
+MARK=/etc/.a31s-storage-display.done
+LOG=/tmp/97-storage-display.log
+[ -f "$MARK" ] && exit 0
+
+# BusyBox grep/sed 都吃 -E；用 * 同时匹配「有空格 / 无空格」两种写法
+NEEDLE_RE='return a\.mount *> *b\.mount'
+REPL="return (a.mount == '/overlay') ? -1 : ((b.mount == '/overlay') ? 1 : 0) /* a31s-storage */"
+
+SEARCH=/www
+n=0
+
+# BusyBox grep 不支持 --include，用管道按后缀过滤（板上实测可用）
+for f in $(grep -rlE "$NEEDLE_RE" "$SEARCH" 2>/dev/null | grep -E '\.(js|uc|lua|htm)$'); do
+	case "$f" in
+		*.orig-a31s) continue ;;
+		*opkg*|*package*|*software*) ;;
+		*) continue ;;
+	esac
+
+	grep -q 'a31s-storage' "$f" 2>/dev/null && continue
+
+	cp "$f" "$f.orig-a31s" 2>/dev/null || {
+		echo "backup failed: $f" >> "$LOG"
+		continue
+	}
+
+	sed -i -E "s@$NEEDLE_RE@$REPL@" "$f" 2>/dev/null
+
+	if grep -q 'a31s-storage' "$f" 2>/dev/null; then
+		echo "patched: $f (prefer /overlay)" >> "$LOG"
+		n=$((n + 1))
+	else
+		mv "$f.orig-a31s" "$f" 2>/dev/null
+		echo "no-op, restored: $f" >> "$LOG"
+	fi
+done
+
+if [ "$n" -gt 0 ]; then
+	: > "$MARK"
+	echo "finished, $n file(s) patched" >> "$LOG"
+elif grep -rq 'a31s-storage' "$SEARCH" 2>/dev/null; then
+	# 上一轮已改过（MARK 丢失/清过配置），字面量自然找不到了，不是故障
+	: > "$MARK"
+	echo "already patched, nothing to do" >> "$LOG"
+else
+	echo "WARN: mount comparator not found, no change made" >> "$LOG"
+fi
+
+logger -t 97-storage-display "done ($n patched)" 2>/dev/null || true
+exit 0

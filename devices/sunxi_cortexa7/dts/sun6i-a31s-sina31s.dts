@@ -1,0 +1,1344 @@
+/*
+ * sun6i-a31s-sina31s.dts
+ *   （仓库实际文件名 = devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts；
+ *    旧注释把【文件名】写成 mars-a31s 是错的，extract-dtb.yml 与 diy.sh
+ *    都按 sina31s 编/拷；下面 model / compatible 里的 mars-a31s 是板级
+ *    标识字符串，不是文件名，保留不动）
+ *
+ * 目标设备：MARS A31s 电视盒子（inphic-i9 公版方案）
+ *           Allwinner A31s (sun6i-a31s, quad Cortex-A7) + 1GB DDR3
+ *           + 16GB NAND (Intel/IMFT 29F16B08CCMF2：单封装 2 CE / 2 die，
+ *             每 die 8 GiB；旧注释「4x H27UBG8T2B / 双通道 / 4 片选」已订正)
+ * 移植目标：OpenWrt / Lean LEDE，主线内核 6.x
+ *
+ * ============================================================
+ *  【本文件所有参数的来源分级 —— 改之前先看这里】
+ * ============================================================
+ *  [A] 实锤：安卓 TTL 串口日志 + adb shell + sys_config.fex + /proc/partitions
+ *            + U-Boot mii/mdio 回显 + 官方 v6.12.119 源码逐字 互证
+ *  [B] 公版推断：内核自带 sina31s-sdk.dts（同 SoC 官方开发板，见 ★改动8）
+ *  [C] 未实测：照 A31 参考设计猜的，可能需要改 —— 全文搜 ⚠️ 定位
+ *
+ *  已知结论清单（原标注为 [A] 级）：
+ *  ★ WiFi2 第 1 步总则（2026-12-04）：以下旧台账里凡写「实锤 / 已证死 /
+ *    结构性不通 / 已排除 / 已上板判无效 / 不要改 / 必保」这类百分之百
+ *    肯定的措辞，一律【降级为「上一轮记录」】，只作对照，不作为本轮免测
+ *    依据。LED 那条旧 [A] 级「PH09 实测」已经被 U-Boot 板测推翻（见下方
+ *    ★ U-Boot 参照台账），所以凡注释写死的结论都要重新上板复核：
+ *    一次一条、等回显，有依赖的拆开、独立的才并行，测完一起整理。
+ *    本轮只做「注释校准 + LED 以 U-Boot 为准」，不新增任何功能节点，
+ *    NAND 完成品 / 网口绿基线的功能行一字不动。
+ *  ★ 权威源补充（2026-12-04）：《A31s主板芯片丝印与物料核对表》
+ *    （拆盖实拍 5 张 + 现场逐条核正 + 公开物料交叉验证；
+ *     板号 CX-A19-V1.3 / 2014.5.28，机身标签 i9 16G+1G）。
+ *    凡本文件注释与该表不一致，【以丝印表为准】：
+ *      WiFi = RTL8188ETV / USB 2.0 / 40.000 MHz 晶振；
+ *      网口 PHY = IC+ IP101GA（3.3 V，PHYID 0x02430C54）；
+ *      PMIC = AXP221s（21 通道 / 2.2 A 充电 / 1% 电量计）；
+ *      DRAM = 2 颗 K4B4G1646Q-HYK0 = 1 GB / 32 bit /
+ *             DDR3L 1.35 V（兼容 1.5 V）；
+ *      NAND = 29F16B08CCMF2（Intel/IMFT 20 nm MLC，2 CE / 2 die，
+ *             page 8192 / block 2 MiB / ECC 40 bit@1 KiB / 需 randomizer，
+ *             READID 89 88 24 4B A9 84）；
+ *      HDMI 按 #10 记为「A31s 集成 HDMI 发送器（主控内置）」。
+ *    ★ 丝印表里以下三条属【上一轮认盘轮状态】，不照搬回本文件功能层：
+ *      a) 「内核 DTS 只声明 1 个 nand@0/rb0 → 只认 CS0 = 8 GiB、
+ *          要看 16 GiB 需补第二个片选节点」已过时 —— 本文件 ★改动17
+ *          已是 reg = <0 1> / allwinner,rb = <0 1> 单节点双 CS 数组，
+ *          实物 2 CE / 2 die / 16 GiB 的口径是准的，实现层已落地；
+ *          照那句改回去等于拆 NAND 完成品。
+ *      b) 「DTS 只改注释、24471 字节 dtb 不用重产、不用拔盘」不适用：
+ *          本轮改了 LED gpios、让开了 gpio-keys，属功能行改动，
+ *          第 3 步【必须重编单 dtb】并在设备上替换，否则 LED 不生效。
+ *      c) 「正在跑的编译不用停 / 下一轮第一次真跑到 nand_create_bbt」
+ *          是当时口径；当前是 wifi2 新分支，DTS 已完成认盘
+ *          （★改动16/18：probe 成功、/proc/mtd 出 nand-recce、只读不写回）。
+ *    ★ 以上全部只动注释；功能行与上一版（LED PH13 + 让开 gpio-keys）
+ *      完全一致，NAND 完成品与网口绿基线一个字不碰。
+ *    SoC       : sun6i-a31s，不是 sun6i-a31（A31 与 A31s 引脚/时钟有差异）
+ *    DRAM      : 丝印版为准 —— 2 颗 SAMSUNG K4B4G1646Q-HYK0（DDR3L，
+ *                各 4 Gb×16），合计 1 GB / 32 bit；DDR3L 1.35 V，
+ *                兼容 1.5 V。旧注释「1GB DDR3 16bit」把位宽写窄了，
+ *                按 #2/#3 现场核正收敛为 32 bit。
+ *                dcdc5=1500mV 与 U-Boot 744 的 reg_dcdc5 / vcc-dram
+ *                1500000 uV 一致（在 DDR3L 的 1.5 V 兼容范围内）。
+ *                ★ 两套编译期口径并列留档，互不覆盖、不改动功能行：
+ *                  fex [dram_para] 记 400MHz / dram_zq=0xBB；
+ *                  U-Boot 744 defconfig 记 CONFIG_DRAM_CLK=432 /
+ *                  CONFIG_DRAM_ZQ=251。丝印表未覆盖这两个数值，
+ *                  不拿其中一套去「订正」另一套，板测时按回显对照。
+ *                ★改动6 依据: boot0 "dram size=1024" + U-Boot "DRAM: 1 GiB"
+ *                            + /proc/iomem "40000000-430fffff / 4cb00000-7fffffff"
+ *                              末址 0x7fffffff → 精确 1 GiB，三处互证
+ *    PMIC      : AXP221s（#5 拆盖丝印 + X-Powers 圆标），fex [pmu_para]
+ *                记为 I2C 0x34 on TWI1 (PH16/17)；U-Boot 源码里的
+ *                "x-powers,axp221" 是该系列兼容串，覆盖 221s，不算错。
+ *                fex 映射: DLDO1→网口PHY  DLDO4→axp_0  ALDO1→WiFi  DCDC5→DDR3
+ *                fex 电压: dcdc1 3000 / dcdc2 1200 / dcdc3 1260 /
+ *                          dcdc4 1240 / dcdc5 1500 / aldo2 1800 / aldo3 3000
+ *                ★ 口径校准（U-Boot 744，见下方参照台账）：U-Boot 侧 PMIC
+ *                  走的是【P2WI / pmic@68 / x-powers,axp221】，不是 TWI1 /
+ *                  0x34；器件本体按丝印表为 AXP221s（21 通道 / 2.2 A 充电 /
+ *                  1% 电量计），两套描述指向同一颗料，不矛盾；
+ *                  两套总线、两个阶段、两套驱动，别混成一条。fex 那条
+ *                  TWI1 0x34 是资料侧记录，本轮【待板测复核】，不写死。
+ *                ★改动14：本文件【不】声明 AXP221 节点，内核不建模任何
+ *                  PMIC 轨 —— 这是上一轮的设计选择（U-Boot 配好、内核不碰），
+ *                  同样降级为「上一轮记录」，本轮电那块要重新测，
+ *                  不因旧注释写「不矛盾 / 原样保持」就跳过。
+ *    NAND      : 29F16B08CCMF2（拆盖丝印实锤），Intel/IMFT 20nm MLC，
+ *                单封装 16 GB / 2 CE / 2 die，每 die 8 GiB —— 不是 4 颗 Hynix
+ *                READID = 89 88 24 4b a9 84（6 字节，fit4/fit5 实测；
+ *                  旧安卓日志只打 4 字节 4b248889，是不完整片段，非另一颗芯片）
+ *                ONFI 参数页可读但 CRC 不被内核采信；997 调试补丁 dump 的
+ *                  geom 字段为 page 8192 / spare 744 / 256 pages per block /
+ *                  4096 blocks per LUN / 1 LUN per CE / 2 bits per cell (MLC)
+ *                ★ 按丝印表 §三5 / §五 收敛口径：OOB 744 B 是【工艺级
+ *                  推断 + 表项声明值】，等 997 的 ONFI 原始参数页 dump
+ *                  校准（若参数页全 FF 则明说不可用）；旧注释写
+ *                  「从推断升为板上实测」说满了，已降级。
+ *                  ECC 40 bit@1 KiB 由 IS903 支持表 + 20 nm L84A 世代
+ *                  双源坐实；448 B / 24 bit@1 KiB 是 Intel 自家 25 nm
+ *                  世代参数（64M25/ME3），【不是本颗料、也不是 Hynix
+ *                  视图】，旧注释归属写错过，一并收回。
+ *                nand_ids.c 表项（diy.sh 的 998 补丁）：SZ_8K / SZ_2M /
+ *                  NAND_NEED_SCRAMBLING / id_len 6 / OOB 744 / ECC 40@1K，
+ *                  显示名保留 "8G" 是因为 chipsize 按 CS0 单 die 8 GiB 填
+ *                ECC 口径别混：40@1K 是表项声明值，不是板上坐实值；
+ *                  U-Boot 侧记 strength 24 / step 1024、OOB 448(avail 110)；
+ *                  内核侧 ONFI raw spare 744；dtb 不写 nand-ecc 相关项，
+ *                  两边 ECC 视角仍待对照（台账第 5/10 节）。
+ *                ★ 998 表项匹配的 READID 与丝印料号逐字节全等，几何与
+ *                  本颗规格一致，【表项不需要改】，只改这里的注释口径。
+ *                nand_p0=0x28010020  nand_p1=0x00eeeeee（fex [nand0_para]）
+ *    PHY       : 以丝印版为准 —— #8 板上真身 IC+ IP101GA（LQFP48，
+ *                单口 10/100BASE-TX/FX，3.3 V，0~70 ℃），硬件 ID
+ *                0x02430C54。旧注释写「IP101A / IP101G」是驱动侧的
+ *                两条表项名，不是板上丝印；按 #8 收敛为 IP101GA。
+ *                ★ 功能行不动：&mdio 的 phy1 仍用通用 c22 真读 MDIO，
+ *                  由驱动 ip101a_g_has_page_register() 自行区分 A/G，
+ *                  【不写死 ID 注入】（★改动12 那个 RTL8211E ID 已收回）。
+ *                U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54，
+ *                "mii info 1" = OUI 0x90C3 Model 0x05 Rev 0x04 100baseT FDX，
+ *                "mii read 1 0-5" range 六值全一致，官方 v6.12.119 icplus.c:67
+ *                逐字 "#define IP101A_PHY_ID 0x02430c54" 双源互证。
+ *                原「RTL8201F 系列」标注【收回】：那只是对 MDIO 地址 1 + MII 的误标，
+ *                地址 0x01、MII 模式（fex gmac_interface=1）仍有效。
+ *                U-Boot 交接态 BMCR 3100 / BMSR 786D = 已上电、Power Down=0、
+ *                Reset 已自清、Link Up、AN Complete、100M 全双工；reg16 = 0000。
+ *    WiFi      : 以丝印版为准 —— #7 现场核死 REALTEK RTL8188ETV，
+ *                USB 2.0 接口 802.11b/g/n、2.4 G、1T1R、150 Mbps，
+ *                旁有 40.000 MHz 参考晶振（批次行 0C00P31 /
+ *                0E08 TAIWAN）。【接口形态按丝印表定为 USB】，不再与
+ *                RTL8189ETV / SDIO 并列当未定项。
+ *                ★ 丝印表 §三4 旁证：Kwrt 旧日志只有
+ *                  "RTW: rtl8189es v5.8.9 ... module init ret=0"、
+ *                  无 probe、无 wlan0；rtl8189es 是 SDIO 驱动，认不到
+ *                  USB 芯片，正好与「USB 版 8188ETV」自洽 → 第 2 步
+ *                  从默认包里摘掉 kmod-rtl8189es 更站得住。
+ *                ★ 仍【待板测实证】：0bda:0179 板上从没枚举过，
+ *                  差 lsusb 一行（与 dmesg 互不依赖，可同批发）；
+ *                  丝印定的是芯片型号与接口，不等于 USB 枚举已跑通。
+ *                USB 靠枚举本来不需要 DTS 节点（本轮也不加）。
+ *                fex wifi_mod_sel=6 / wifi_usbc_id=1 / wifi_power=axp22_aldo1
+ *                ★ U-Boot 744 的 axp22x.dtsi 里 reg_aldo1 只有轨名，
+ *                  无电压约束 / 无 always-on / 无 supply 引用，defconfig
+ *                  也没有 CONFIG_AXP_ALDO1_VOLT —— WiFi 那路电在 U-Boot
+ *                  侧同样是空壳，硬件有没有电【待验】，用户已否决万用表。
+ *    串口      : UART0 = PH20(TX)/PH21(RX)，115200n8
+ *                ★ fex [uart_para] 实锤 + /proc/iomem "01c28000/01c28800 sw_serial"
+ *                  上游 sun6i-a31.dtsi 的 uart0_ph_pins 也是这两脚
+ *                  原写 PH0/PH1 是错的（见 ★改动1）
+ *    IR        : PL04, 电源键码 0x1A, addr 0xFB04（fex [ir_para]）
+ *                ★改动8/11: 引脚组 s_ir_rx_pin 由上游 sun6i-a31.dtsi
+ *                  的 r_pio 提供（PL4 / function = "s_ir"），本文件不自造
+ *    按键      : 旧台账写 PH13 = sprite_gpio0 卡刷键（fex [card_boot] /
+ *                [boot_init_gpio]），并据此警告「不要照抄官方 LED」。
+ *                ★【整条翻案，2026-12-04】U-Boot DTS 把 PH13 作状态 LED，
+ *                  U-Boot 命令行逐条实测点灯闭合（PH13 / 高电平亮），
+ *                  744 分支 SPL 也把 gpio 237 配输出高来点灯 —— 同一批
+ *                  寄存器读数完全可能是点灯配置，不是按键脚。
+ *                  故「PH13 是卡刷键 / PH09 才是蓝灯 / 不要照抄官方 LED」
+ *                  全部降级重查；LED 一律以 U-Boot 为准（PH13）。
+ *                  按键真实脚位【待板测】，本轮先让开不与 LED 抢 GPIO。
+ *    mmc0      : ★改动7 —— 卡槽【硬件存在但无卡】（日志 "cmd 8 timeout" =
+ *                无卡响应；fex [mmc0_para] sdc_used=1 + PA4 CD 脚说明硬件在）。
+ *                官方 sina31s-sdk.dts 同写 cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>
+ *                （PA4），与本 .fex 完全一致。本文件仍【不声明】（FEL 阶段不需要）。
+ *    HDMI      : 以丝印版为准 —— #10 为 HDMI Type-A 母座，A31s 主控
+ *                集成 HDMI 发送器（主控内置）。旧注释「GM7121 外接编码
+ *                器 / 不是 SoC 内置 / 不可照抄 &hdmi / 写了也不出图」
+ *                整条【降级为板上记录】，不再写死：fex 的
+ *                tv_module_name="gm7121" 与 U-Boot 日志
+ *                "[TV] gm7121_module_init finish!" 只说明当时 BSP 走
+ *                过这条路径，待原厂 DTB / 板上回显校准，不据此推翻丝印。
+ *                ★ 功能行不动：本文件仍【不声明】disp/tv/hdmi。
+ *                ★ 差异记台账：U-Boot 744 自己开了 &hdmi / &hdmi_out，
+ *                  内核这张表没开；两边不共用一张 dtb（见台账 d 条）。
+ *    启动方式  : 当前板上链路 = U-Boot 提示符 → 网口 TFTP fit5.bin 到
+ *                0x42000000 + U 盘 FAT dtb 到 0x45000000 → bootm 进 Kwrt 内核；
+ *                内核已认盘（/proc/mtd 出 nand-recce），NAND 只读不写。
+ *                旧注释「FEL 推内存 + initramfs，不碰 NAND」是早期设计留档，
+ *                不是当前状态；不 saveenv / 不敲 boot / 不拔 U 盘。
+ *
+ *  分区表（fex [partition] 与 /proc/partitions 双重验证，11/11 全对，单位 MB）：
+ *    nanda=bootloader 16  nandb=env 16   nandc=boot 16   nandd=system 768
+ *    nande=misc 16        nandf=recovery 32  nandg=private 16(keydata=1)
+ *    nandh=databk 128     nandi=data 2560
+ *    nandj=cache 32       ★改动6: 原写 512 —— fex 写 1048576 扇区(512M)，
+ *                         但 U-Boot fastboot 实读 0x2000000 = 32MB，以实读为准
+ *    nandk=UDISK 剩余(约 9714)
+ *    ★ 以上是安卓 fex 的【逻辑分区】（MB），不是物理 die/CE 视图；
+ *      物理是单封装 2 die × 8 GiB = 16 GiB，由 CS0/CS1 两个片选各管一颗。
+ *    ★ 没有任何单个分区是 16G，旧版把 system 写 400M/1568M/16G 全是错的
+ *
+ *  MAC 地址：
+ *    wlan0 08:D8:33:0B:C4:03  ← IEEE 注册，真烧录，必保
+ *    eth0  1E:47:EC:5F:E9:D9  ← 由 A31s SID efuse 算出，变则在
+ *                                /etc/config/network 里 option macaddr 写死
+ *    ★改动5: FEL 启动不跑原厂 U-Boot 的 SID 烧录逻辑，eth0 MAC 可能每次变，
+ *            第一阶段就在 OpenWrt 侧写死，【不要】写进 DTS（会与 SID 冲突）。
+ *            回退轮 ip -d link 实测 02:51:08:04:9a:70，与上面值不同，属已知漂移。
+ *
+ *  ★改动8（第二轮修正，依据官方 sun6i-a31s-sina31s-sdk.dts）：
+ *    1) &gmac pinctrl-0: gmac_pins_mii（猜的）-> gmac_mii_pins（官方实名）
+ *    2) &gmac phy-supply 曾改 &reg_dldo1（AXP221 DLDO1，官方名
+ *       "vcc-gmac-phy" 3300mV，与 fex gmac_power=axp22_dldo1 吻合）
+ *       —— ★改动13 又改过去，★改动14 已回退，原因见下
+ *    3) IR: 删掉自造 ir_pl4_pin，改用官方节点 &ir + s_ir_rx_pin
+ *       （★改动11 核实：该标签由上游 sun6i-a31.dtsi 的 r_pio 原生提供）
+ *
+ *  ★改动9（编译阻断级修复，第三轮）：
+ *    删掉 #include "sun6i-a31s-sina31s-core.dtsi"
+ *    —— 该文件第 43 行自带 /dts-v1/; 与本文件版本声明冲突，
+ *       dtc 报 "core dtsi:43.1-9 syntax error" 直接 FATAL 中断 make dtbs。
+ *    配套假设已被 ★改动11 推翻：gmac_mii_pins / s_ir_rx_pin 本来就由
+ *    上游 sun6i-a31.dtsi 提供，自造附录反而造成 duplicate_label，
+ *    现已整块删除，引用直接落到上游节点。
+ *
+ *  ★改动10（编译阻断级修复，第四轮）—— 收干净 ★改动9 的尾巴 + 原稿语法错：
+ *    1) 第 255 行 label "led-status:" -> "led_status:"
+ *       DTS label 不允许连字符，dtc 在主 dts:255.19-20 报 syntax error。
+ *       这是原稿自带的错，之前被 dtsi:43 挡住没报出来（dtc 遇错即停）。
+ *    2) 删掉悬挂的 &reg_dldo1 节点（其标签原本来自被删的 core dtsi），
+ *       phy-supply 指回已声明的 reg_vcc3v3。
+ *    3) 删掉附录里重复的第二份 &mdio / phy1（duplicate label + node），
+ *       全文只保留 GMAC 章节一份。
+ *    以上均为纯语法/引用层修复，【没动任何硬件值】：
+ *       PH09 / PHY 地址 1 / MII / 1 GiB / 七路电压 全部保持实测值。
+ *
+ *  ★改动11（第五轮，依据用户提供的上游 sun6i-a31.dtsi 全文）：
+ *    红点：sun6i-a31.dtsi:1397.29-1400.6 ERROR (duplicate_label)
+ *          Duplicate label 's_ir_rx_pin' on
+ *            /soc/pinctrl@1f02c00/s-ir-rx-pin  （上游 r_pio）
+ *            /soc/pinctrl@1c20800/ir-rx-pin    （本文件自造附录）
+ *    定性：dtc 已从 parse 进入 checks，是命名冲突，与引脚/电压/寄存器值无关。
+ *    改动（同一根因：自造重复 pinctrl 组）：
+ *      1) 删掉文件末尾附录整块 &pio，其中 gmac_mii_pins / s_ir_rx_pin
+ *         与上游 label 重名（后者是当前红点，前者是排队等报的下一颗雷）。
+ *         自造 IR 组还挂错控制器（PL4 属 r_pio 却塞进 pio）、
+ *         function 写成 "ir"（上游为 "s_ir"）、MII 引脚列表也不对。
+ *      2) 删掉自造 uart0_ph20_pins，&uart0 的 pinctrl-0 改指上游
+ *         uart0_ph_pins（pins = "PH20","PH21" / function = "uart0"）。
+ *      3) &gmac 的 &gmac_mii_pins、&ir 的 &s_ir_rx_pin 【一字不改】，
+ *         删掉重名定义后自动解析到上游正确节点。
+ *      4) &mdio 里重复的 #address-cells / #size-cells 删掉（上游
+ *         snps,dwmac-mdio 已自带），贴合官方 sina31s-sdk.dts 写法。
+ *    已核对上游原文，三组 label 名逐字一致，故引用无需改名。
+ *    绝不使用 dtc -f 强制输出：重复 label 会让引用落到不确定节点。
+ *
+ *  ★改动12/13（第六轮，两刀一起落地）—— 【本轮都已修正/回退，留档不抹账】
+ *    第一刀（★改动12）：phy1 的 compatible 换成 "ethernet-phy-id001c.c915"。
+ *      原意是让专用 PHY 驱动被选中，治 "Failed to reset the dma"。
+ *      后经源码 + 板上双重考证【判定写错，见 ★改动15】：该 ID 是 Realtek
+ *      RTL8211E 千兆 PHY，且 DT 带 ethernet-phy-idXXXX.XXXX 时内核走
+ *      phy_device_create() 直接注入、不读硬件 MDIO（官方 v6.12.119
+ *      fwnode_mdio.c / phy_device.c 逐字），sysfs 的 phy_id 是自证循环。
+ *    第二刀（★改动13）：在 &i2c1 下补 AXP221 最小节点 + DLDO1 真轨，
+ *      &gmac phy-supply 指向它、&pio 补 vcc-pa-supply。
+ *      上一轮 r8359 记录：AXP221 读 ID 成功，但第一笔 I2C 写起
+ *      "I2C bus locked, block: 1, time_left: 0"（3.859245 起每 2.080s 共 16 次），
+ *      35.072531 "Failed to register dldo1" → 12.027480 gmac deferred probe
+ *      pending → 第一刀挂空挡；干净 rebind 三次同模式。
+ *      ★ 降级：这只说明「当时那条 TWI1 + Linux 运行时注册」的实现路径
+ *        没跑通，不升级成「结构性不通 / 已证死」；本轮电那块要重新板测，
+ *        不以旧结论免测（见 ★ U-Boot 参照台账第 3 条）。
+ *
+ *  ★改动14（第七轮，回退第二刀）—— 上一轮记录为绿基线；
+ *    本轮需回归复核，不作免测依据
+ *    改动（四处，全在本文件）：
+ *      1) &gmac 的 phy-supply 由 &reg_dldo1 改回 &reg_vcc3v3
+ *      2) 删掉 &i2c1 下整个 pmic@34（axp22x / dldo1）段，&i2c1 回到上游
+ *         默认 disabled，内核不实例化这条总线上的任何设备
+ *      3) 删掉 &pio 的 vcc-pa-supply（PA bank 回到 regulator-dummy，预期回归）
+ *      4) 删掉只为 pmic@34 引入的 irq.h 头文件
+ *    依据：官方 sun6i-a31.dtsi 的 gmac 节点本就不写 phy-supply，
+ *      整份 dtsi 无 vcc3v3 / reg_vcc —— 「内核不通过 regulator 管这路网口电」
+ *      就是上游基线，回退不是砍功能。
+ *    回退轮锚点：rootfs 236,910,592 B / 0xE1EF800；
+ *      fdt-1 23,988 B / crc32 160ad042 / sha1 efb7d0a272bbb1b6a1a9b65f9bc17a07e952fee6
+ *      （DTS 改过，与 r8359 的 1bfa040b / f3476665... 不同，确认没吃缓存旧 dtb）；
+ *      kernel sha1 6325d60d765f6f70d6fbf587c6d3e909b65fd79c。
+ *      内核版本串仍是 6.12.119 ... Thu Nov 26 02:26:57 2026 / r8359-bc7f99dd4，
+ *      与 r8359 逐字相同 —— 【锚点只能靠 FIT hash，不能靠版本串】。
+ *    上一轮板上记录（本轮回归复核）：无 I2C bus locked / 无 dldo1 /
+ *      devices_deferred 空 /
+ *      1.770106 打出 DWMAC1000 / 4.183049 绑 RTL8211E 千兆（错驱动，注入所致）；
+ *      39.899343 "Failed to reset the dma" 回归老基线红点；
+ *      0bda:0179 仍无枚举、wlan0 仍无。
+ *      上一轮 DT 级记录：i2c@1c2b000/status = disabled、
+ *      pmic@34 与 supply 属性均无匹配、
+ *      ethernet@1c30000/phy-supply 与 regulator-vcc3v3/phandle 同为 0x24。
+ *
+ *  ★改动15（本轮，唯一改动）—— 第一刀改回通用 c22，让内核真读硬件 ID
+ *    证据链（板上逐字 + 官方 v6.12.119 源码逐字）：
+ *      U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54 → PHYID 0x02430C54；
+ *      "mii dump 1 0/1" pretty-print 与逐位解读一致（Power Down=0 / Link Up /
+ *      AN Complete / 100M FDX）；"mii read 1 0-5" range 六值全一致；
+ *      "mii read 1 16" = 0000（IP10XX_SPEC_CTRL_STATUS，APS 未开）；
+ *      "mdio list" = ethernet@1c30000: 1 - Generic PHY（U-Boot 侧绑定，
+ *      与内核侧 DT 注入硬绑 RTL8211E 是两回事，别混）。
+ *      官方 icplus.c:67 "#define IP101A_PHY_ID 0x02430c54"；驱动表两条
+ *      "ICPlus IP101A" / "ICPlus IP101G"，用 ip101a_g_has_page_register()
+ *      写 reg20 探测区分二者。★ 板上丝印按丝印表定为 IP101GA（#8），
+ *      但功能行仍走 c22 真读 MDIO、由驱动自己区分 A/G，不写死型号 ID；
+ *      丝印定型号，驱动定绑定，两件事不混。
+ *      MDIO 统计（回退轮内核侧）：transfers 41 / reads 24 / writes 17 / errors 0，
+ *      mdio_bus.c 的 device 级组只统计 addr=1；但 0 errors 不等于读到有效数据
+ *      （从机不响应读回 0xFFFF 是正数，照样计 reads 不计 errors）。
+ *    改动：&mdio 的 phy1 只把 compatible 从
+ *      "ethernet-phy-id001c.c915" 换成 "ethernet-phy-ieee802.3-c22"。
+ *      官方 of_mdiobus_child_is_phy() 认 c22 → fwnode_mdiobus_register_phy()
+ *      里 fwnode_get_phy_id() 对该串返回 -EINVAL → 走 get_phy_device()
+ *      真读 MII_PHYSID1/2，顺带把「MDIO 通不通」一起验了。
+ *      （整行删掉 compatible 等价，但留 c22 更贴近上游写法。）
+ *      reg = <1> / phy-mode = "mii" / phy-handle / phy-supply 全部不动。
+ *    一次只动一个变量：第一刀这一处之外，.config / yml / diy-part2.sh /
+ *      kernel-patches/ 的 999-mv64xxx 补丁（已上板判无效、无害）一律不动。
+ *    验收口（进 shell 后按顺序）：
+ *      1) cat /sys/bus/mdio_bus/devices/stmmac-0:01/phy_id → 期望 0x02430c54
+ *         若 PHY 注册失败 / 读回全 1，反而直接坐实内核阶段 MDIO 或 PHY 有问题
+ *      2) cat 同目录 uevent、dmesg | grep -i -E 'ip101|icplus|PHY|stmmac'
+ *         → 期望驱动名 ICPlus IP101A 或 ICPlus IP101G（丝印为 IP101GA），
+ *           不再是 RTL8211E
+ *      3) dmesg | grep -i 'Failed to reset' → 看 DMA 红是否消失
+ *      4) 查看 /sys/class/net 下的接口 → 看 eth0 是否真起来
+ *    已知源码侧预期动作（不是异常）：绑上正确驱动后 ip101a_config_init()
+ *      会 phy_set_bits(phydev, 16, BIT(1)) 开 Auto Power Saving，
+ *      reg16 由 0000 变 0002 属正常；APS 是否影响 RXC 上板前不预判。
+ *    诚实代价：DMA 红可能仍在。6.12 stmmac_main.c:1228 设
+ *      mac_requires_rxc = true、mac_managed_pm = true，缺 6.18+ 那批
+ *      phylink_prepare_resume() 补丁 → 「内核 probe→open 之间把 PHY 挂起、
+ *      RXC 断掉 → dwmac_dma_reset() 写 SWR 后 200ms 不自清」仍是开着的推断，
+ *      不是结论。若红还在，下一刀才轮到源码侧查 PM / 给 MAC 打 resume，
+ *      上一轮给的方向是「不把 ★改动13 原样贴回来」，本轮照收为
+ *        参考，但不作为「电不用再测」的依据。
+ *    判定口径（旧记录，本轮重新板测）：当时写「网口 + WiFi 都能用 →
+ *      I2C 这条线就不再回来；只有 DMA 红还在 / 0bda:0179 仍不枚举，
+ *      才坐实必须回头攻电，且应换实现（U-Boot 侧确认 DLDO1/ALDO1、
+ *      PHY resume、时钟侧）」。其中「坐实 / 就不再回来 / 已排除」
+ *      一律降级：U-Boot 744 的轨名与总线口径已经校准进上方台账，
+ *      电这块本轮起单独开线重新测，不因旧注释写死就跳过。
+ *    WiFi 侧同样：0bda:0179 双阶段不枚举是【上一轮记录】，
+ *      ALDO1 是原有缺口、是【待验】，不是「已量到没电」。
+ *
+ *  ============================================================
+ *  ★ WiFi2 第 1 步：U-Boot 参照台账
+ *    对照源 = ruoshui66697/u-boot31 分支 nand-744-40bit，
+ *    HEAD 584c4df（2026-12-04 拉取；Dec 4 Update board.c）。
+ *    main 分支的 sun6i-a31s-sina31s.dts 与 744 逐字相同
+ *    （md5 f3fa24ac67a1aa120c3ab2ba87d88611），LED 结论不受分支影响。
+ *
+ *  参照目的：只做【轨名 / 电压 / 总线口径 / LED 脚位】的校准与备注，
+ *  不把 U-Boot 的 PMIC 节点整段搬进内核表。U-Boot 与内核是两套不同的
+ *  总线、阶段、驱动；LED 以 U-Boot 为准，电只作参考且一律标注待验。
+ *
+ *  (1) U-Boot 侧电是三件套凑起来的，不是一份 DTS 单独决定：
+ *      a) arch/arm/dts/sun6i-a31s-sina31s-core.dtsi
+ *         include "sun6i-a31s.dtsi" + "sunxi-common-regulators.dtsi"；
+ *         &p2wi { status = "okay"; axp22x: pmic@68 {
+ *                compatible = "x-powers,axp221"; reg = <0x68>;
+ *                interrupt-parent = <&r_intc>;
+ *                interrupts = <0 IRQ_TYPE_LEVEL_LOW>; }; };
+ *         再 include "axp22x.dtsi" 提供全套轨定义。
+ *         ★ 器件本体按丝印表 #5 为 AXP221s；这里 "x-powers,axp221"
+ *           是 U-Boot 源码里的兼容串原文，照抄不改，覆盖 221s。
+ *      b) configs/Sinlinx_SinA31s_defconfig（744 分支现值）：
+ *         CONFIG_DEFAULT_DEVICE_TREE="sun6i-a31s-sina31s"
+ *         CONFIG_AXP_DLDO1_VOLT=3300        ← Kconfig 硬编码电压
+ *         CONFIG_ENV_IS_IN_NAND=y / ENV_OFFSET 0xC00000 /
+ *           ENV_SIZE 0x20000 / ENV_RANGE 0x400000
+ *         CONFIG_BOOTDELAY=5（744 值；main 是 10，各属各分支，别再混）
+ *         CONFIG_BOOTCOMMAND = USB 优先、NAND 回退（不是 FEL 停 shell）
+ *         CONFIG_SPL_GPIO=y / CONFIG_SPL_SUNXI_LED_STATUS=y /
+ *           CONFIG_SPL_SUNXI_LED_STATUS_GPIO=237 / ACTIVE_HIGH=y
+ *      c) board/sunxi/board.c：axp_init() 之后，只有 defconfig 定义了
+ *         对应 CONFIG_AXP_*_VOLT 才编入 axp_set_dcdc* / aldo* / dldo*
+ *         / eldo* / fldo*；744 当前只定义了 DLDO1_VOLT，
+ *         所以实际只调 axp_set_dldo(1, 3300)。
+ *      d) include/configs/sunxi-common.h（744 分支新增
+ *         SINA31S_BOOT_ENV_SETTINGS，固化进编译期默认环境，
+ *         不再是运行时 saveenv）：
+ *           mtdids  = nand0=1c03000.nand
+ *           mtdparts= 1c03000.nand:2m@512m(dtb),512m@514m(kernel),-(data)
+ *           bootcmd_usb  : root=/dev/sda2，fatload usb 0:1 0x42000000
+ *                          uImage，nand read 0x4a000000 0x20000000 0x6000
+ *                          取 dtb，bootm 0x42000000 - 0x4a000000
+ *           bootcmd_nand : nand read kernel 0x20200000 0x5000000，
+ *                          同样从 0x20000000 取 0x6000 字节 dtb 到
+ *                          0x4a000000，bootm 0x42000000 - 0x4a000000
+ *           BOOTM_SIZE 由 0xa000000 改为 0x20000000（板上实测口径）
+ *         → 这条对第 3 步最有用：设备上那张【专门给内核】的 dtb
+ *           就在 NAND 绝对 0x20000000、长度 0x6000，USB 与 NAND 两支
+ *           启动都从那里取、递到 0x4a000000，不再用 fdtcontroladdr。
+ *           重编单 dtb 后替换的就是这一格；U-Boot 自己仍用内嵌那份
+ *           （CONFIG_DEFAULT_DEVICE_TREE 写死），两边不是共用一张表。
+ *
+ *  (2) 轨名 / 电压口径对照（U-Boot 侧文本，供本文件注释校准）：
+ *      reg_dldo1  -> 3300000 / 3300000 uV，name "vcc-gmac-phy"，
+ *                    &gmac phy-supply = <&reg_dldo1>
+ *      reg_aldo3  -> always-on，2700000~3300000 uV，name "avcc"，
+ *                    &lradc vref-supply = <&reg_aldo3>
+ *      reg_dcdc1  -> always-on，3000000 uV，name "vcc-3v0"，
+ *                    &mmc0 vmmc-supply = <&reg_dcdc1>
+ *      reg_dcdc2  -> name "vdd-gpu"；reg_dcdc3 -> always-on "vdd-cpu"
+ *      reg_dcdc4  -> always-on "vdd-sys-dll"
+ *      reg_dcdc5  -> always-on，1500000 uV，name "vcc-dram"
+ *      reg_dc5ldo -> 700000~1320000 uV，name "vdd-cpus"
+ *      reg_aldo1  -> axp22x.dtsi 里【只有 regulator-name = "aldo1"】：
+ *                    无 min/max 电压、无 always-on、无任何 supply 引用；
+ *                    defconfig 也没有 CONFIG_AXP_ALDO1_VOLT，
+ *                    axp_set_aldo1 那段根本没编进去。
+ *      reg_aldo2 / reg_dldo2~4 / reg_eldo1~3 同理只有名字。
+ *      → 口径只写到这里为止：fex 的 wifi_power=axp22_aldo1 对应轨名
+ *        aldo1，但【电压、使能状态、是否真给 WiFi 模块供电】在 U-Boot
+ *        侧同样是空壳，板上从没量过（用户已否决万用表），一律【待验】，
+ *        不写死、不写进 DTS、不据此推「没电」。
+ *      → 旧台账「U-Boot 日志逐字复述七路电压」是 fex 侧记录，
+ *        与这份 DTS/Kconfig 的轨名不是同一套口径，本轮一起复核。
+ *      → 器件级电压（丝印表，与上列轨名互补、不冲突）：
+ *          IP101GA 网口 PHY 3.3 V；DDR3L 1.35 V（兼容 1.5 V）；
+ *          NAND VCC 3.3 V / VCCQ 1.8 V；AXP221s 21 通道供电。
+ *          这些是物料规格，不是板上量到的实测值；板上从没量过
+ *          （用户已否决万用表），一律【待板测复核】，不写死。
+ *
+ *  (3) 总线口径别混（最容易再踩）：
+ *      U-Boot 侧：P2WI 总线（&p2wi，PL0/PL1，i2c@1f03400，
+ *                 allwinner,sun6i-a31-p2wi），PMIC 地址 0x68，axp221。
+ *      内核历史试的：TWI1 / I2C1（PH16/17，i2c@1c2b000），pmic@34，
+ *                 Linux axp20x 运行时注册 regulator。
+ *      两套不是一条总线、不是一个阶段、不是一个驱动。旧台账里
+ *      「★13/★16 已上板证死、实现层结构性不通、别贴回来」全部降级
+ *      为【上一轮记录】，只说明「那条实现路径当时没跑通」，不等于
+ *      「PMIC 建模一律不行」，更不作为本轮免测依据。
+ *
+ *  (4) LED：以 U-Boot 为准（本轮唯一拍板项）
+ *      U-Boot 顶层 DTS 67-74 行：
+ *        leds { compatible = "gpio-leds";
+ *               led-0 { label = "sina31s:status:usr";
+ *                  gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>;  （PH13）
+ *               }; };
+ *      无 default-state、无 trigger（默认不亮 ≠ 不能亮）。
+ *      744 分支另在 SPL 把 PH13 = gpio 237 配输出高（U-Boot 全程亮），
+ *      并在跳内核前 board_quiesce_devices() 把 237 拉低交班，注释明写
+ *      「内核 dtb 不接管这个脚」。这正好闭合现象：U-Boot 亮 → 交班灭
+ *      → 内核表一直拉 PH09 → LuCI 里怎么改都不亮。
+ *      本文件旧注释（[A] 级「PH09 实测」/「PH13 是卡刷键、
+ *      不要照抄官方 LED」）整段作废，按本段订正。
+ *
+ *  (5) 本轮【必须重新板测】清单（旧注释写死的话一律不作免测依据）：
+ *      1) LED：显式递新 dtb 后 /sys/class/leds/ 节点名、常亮、
+ *         heartbeat、LuCI 开关是否真驱动 PH13 —— 只认回显。
+ *      2) 按键：PH13 是否真是卡刷键、真实脚位在哪 —— 旧 fex
+ *         笔记一并降级重查；本轮先让开，不与 LED 抢同一 GPIO。
+ *      3) 电：ALDO1 / DLDO1 轨名、电压、使能状态；P2WI 0x68 与
+ *         TWI1 0x34 两套口径各查各的；不因「上一轮说证死」跳过。
+ *      4) WiFi：0bda:0179 是否枚举、wlan0 是否出现 —— 差 lsusb 一行。
+ *      5) 回归：eth0 能 ping、NAND /proc/mtd 与已固化系统、LuCI 可进。
+ *      板测纪律：一次一条、等回显；有依赖的拆开，独立的才并行；
+ *      中途不逐条分析，测完一起整理。
+ *
+ *  (6) 丝印表为准后的 7 处口径收敛（本版落笔，全在注释）：
+ *      WiFi 接口定为 USB / 删 8189ETV-SDIO 并列；PHY 收敛 IP101GA；
+ *      PMIC 补 AXP221s；DRAM 改 32 bit + 两颗料号；OOB 744 降回工艺级
+ *      推断、448+24bit 归属收回；16384 MiB 标注「可能手动指定、不传内核」；
+ *      HDMI 按 #10 改「主控内置」、GM7121 降级留档。
+ *      ★ 上述 7 处【没有一行改到功能代码】，NAND / 网口 / USB / 供电
+ *        的功能行与上一版逐字相同；见文件末尾「落笔范围」清单。
+ *      ★ 丝印表 §五/§六 三条旧轮次状态不照搬，见文件头「权威源补充」。
+ *  ============================================================
+ *
+ *  ★改动16（认盘轮，本轮唯一改动）—— 补 NAND 控制器与只读探测分区
+ *    以本仓库为准；板上那份早期测试件 DTS 不作依据。
+ *    落笔范围：本文件 1 处，零新增文件；diy.sh / workflow / .config 不动。
+ *    节点（挂根节点下，不依赖上游 nfc label，主线 sun6i-a31.dtsi 没有该节点）：
+ *      compatible = "allwinner,sun4i-a10-nand"
+ *        —— 主线 binding 无 sun6i-a31 专属项；2015 年 U-Boot 给 A31 补
+ *           nfc 节点用的是 "allwinner,sunxi-nand"，Hans de Goede review
+ *           逐字纠正为 "allwinner,sun4i-a10-nand"，A31 NFC 本就是 sun4i 系。
+ *           已上板验：probe 成功、/proc/mtd 出 nand-recce，无需换 A23 compatible。
+ *      reg <0x01c03000 0x1000> / interrupts <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>
+ *        —— 中断号取自 2015 A31 patch 的 nfc 节点，主线 A23 binding 示例同 70；
+ *           A31 的 spi0~3 是 65~68，70 紧随其后。probe 静默失败与「DTS 写错」
+ *           表现一样，都查不到 /proc/mtd，故首轮必须看 dmesg 区分。
+ *      clocks <&ccu CLK_AHB1_NAND0>, <&ccu CLK_NAND0> / clock-names "ahb","mod"
+ *      resets <&ccu RST_AHB1_NAND0> / reset-names "ahb"
+ *        —— A31 AHB gate 0x060 BIT(13)、mod 0x080 BIT(31)、reset 0x2c0 BIT(13)。
+ *      不写 pinctrl-0：主线 A31 dtsi 没有 nand 引脚组，那套 nand_pins_a /
+ *        nand_cs0~3 / nand_rb0~1 只存在于 2015 U-Boot patch，自造会重演
+ *        ★改动11 的 duplicate_label；U-Boot 启动时已把 PC 口配成 nand0。
+ *      不写 dmas / nand-ecc-*：均为 optional，且 OOB/ECC 各套数还没对齐
+ *        （U-Boot 实测 448/avail 110、24bit@1024；内核 ONFI raw spare 744、
+ *        nand_ids.c 表项 40bit@1K；老 OpenWrt 4.1 补丁 40bit@1K）。
+ *        旧注释写「本文件头 640、20bit」是错的，已按丝印版订正。
+ *        认盘轮不读数据，先不调；ECC 对照是独立一条线，别在这刀里动。
+ *    分区：fixed-partitions，仅一个 read-only 探测分区。
+ *      ★改动16 原落点 partition@20000000（512M 起、64M）已由 ★改动18
+ *      挪到 FIT 槽 0x2000000 起、6 MiB；当时「0~512M 整段不建节点」的
+ *      口径也按 ★改动18 放宽为「不建可写节点」，见末尾「冻结 + 冗余带」。
+ *    前置项已由 diy.sh「拆件 / 查丝印」版落地，不再是「未验」：
+ *      CONFIG_MTD_NAND_SUNXI=y 已写进 target/linux/sunxi/config-6.12；
+ *      998-intel-29f16b08ccmf2-nand-ids.patch 已按 6 字节 READID 补表项
+ *      （几何 SZ_8K / SZ_2M / 744 / 40@1K 一字未动，只把显示名改成板上丝印）；
+ *      &ccu 与 CLK_AHB1_NAND0 / CLK_NAND0 / RST_AHB1_NAND0 上板编译通过。
+ *      ★改动17 只把 nand@0 的 reg / allwinner,rb 扩成双 CS 数组，不碰以上任何一项。
+ *    验收：显式递本轮新编 dtb（照原链启动等于没改）；/proc/mtd 出表；
+ *      dmesg 无 "Bad block table written" / "Ignoring bad block marker"；
+ *      两笔 nand read 仍 Bytes read: OK；进完整 root@LEDE:/# 而非 root@(none):/#。
+ *
+ *  ★改动17（本轮唯一改动）—— 单节点 reg = <0 1>，内核与 U-Boot 同认 16 GiB
+ *    【结论】不是补 nand@1 子节点，而是把 nand@0 的
+ *      reg = <0 1> / allwinner,rb = <0 1> 写成双 CS 数组。用户点出的
+ *      「U-Boot 好像是 <0 1>」是对的，上一版给的两个子节点写法已撤回。
+ *
+ *    【证据链（源码级，非板上实测）】
+ *      1) sunxi 驱动按 reg 数组逐项填 chip->sels[i].cs，nsels = 数组长度，
+ *         再 ret = nand_scan_ident(mtd, nsels, NULL)（U-Boot 2026-04
+ *         clean sunxi_nand_chip_init() patch 逐字）；Linux 侧同构：
+ *         「nsels: number of CS lines required by the NAND chip」+
+ *         sels[] __counted_by(nsels)，sunxi_nand_chips_init() 每个 DT
+ *         child 注册一个 MTD（linux-mtd 2026-11 patch 逐字）。
+ *         nsels 就是 nand_scan_ident 的 maxchips，多 CS 合成【一个】nand_chip。
+ *      2) MTD maintainer Boris Brezillon，linux-mtd 2016-02-23 逐字：
+ *         「The only case where you'll need to specify numchips > 1 is
+ *          when you have a NAND chip stacking several dies, each of them
+ *          accessible with its own CS line」，并给出 sunxi DT 示例
+ *          nand@0 { reg = <0 2>; allwinner,rb = <0 2>; }（CS0+CS2 属同一颗
+ *          芯片的两个 die）；两颗【独立】芯片才实例化两个 nand_chip、
+ *          写两个 DT child。Sascha Hauer 当场确认「多 CS 只用于多 die 单芯片」。
+ *      3) binding：allwinner,sun4i-a10-nand.yaml 的 allwinner,rb 是
+ *         uint32-array（minItems 1 / maxItems 2，每项 0 或 1）；nfc 下
+ *         #address-cells = 1 / #size-cells = 0，reg 每个 cell 编码一个 CS。
+ *         所以 <0 1> 是合法的两元素数组，不是「地址 0 长度 1」。
+ *      4) 板上：29F16B08CCMF2（丝印表 #4 三重坐实）= 单封装 2 CE /
+ *         2 die，每 die 8 GiB，正命中第 2 条的「多 die 单芯片」情形；
+ *         U-Boot 屏上记【单一】16384 MiB、第二 die 是 +0x200000000
+ *         精确镜像（台账 A2）。★ 按丝印表 §三2：16384 MiB 数值虽与
+ *         实物容量恰好相等，但它可能是「读不到 ID 时手动指定」的值、
+ *         【不传给内核】，不能当作 U-Boot 真枚举到 16 GiB 的证据；
+ *         来源与真值分开记。按第 1 条语义反推 U-Boot 那份 dtb 的
+ *         nand@0 就是 <0 1> 这类数组（板上没直接 dump U-Boot dtb，
+ *         此句属源码逻辑推断，不盖章）。
+ *
+ *    【为什么撤回上一版】nand@0 + nand@1 两个子节点 = 把单封装双 die
+ *      误当成两颗独立芯片，内核会出 mtd0/mtd1 各 8 GiB、地址各自从 0 起，
+ *      与 U-Boot 单一 16 GiB 连续设备不同构，校验两边数据还得换算偏移。
+ *      本版改成单节点后：内核 mtd0 应为单一 16 GiB 连续，U-Boot 的
+ *      +0x200000000 直接对应内核 mtd0 同偏移，两边数据可直接按同一偏移比。
+ *
+ *    【落笔】只改 nand@0 两行属性、删掉上一版误加的 nand@1 子节点；
+ *      partitions / ECC / pinctrl-0 / bootargs 全不动（该刀时 partition
+ *      仍是 512M 落点；★改动18 才把它挪到 FIT 槽，属独立一刀）。
+ *      CS1/RB1 = PC3/PC7 沿用 U-Boot 启动时配好的 nand0 功能（linux-sunxi
+ *      2022-10 Samuel Holland：硬件 CS/RB 用 pinctrl function 2、
+ *      pinctrl-names 必须是 default）；自造组会重演 ★改动11 duplicate_label。
+ *
+ *    【上板判据（只认回显）】dmesg 报单一 16384 MiB / 16 GiB 设备（不是
+ *      两行 8192 MiB）；/proc/mtd 单行、size = 0x400000000、erasesize
+ *      0x200000，nand-recce 仍在；U-Boot mtd list 16384 MiB 对齐；
+ *      无新增 ECC / uncorrectable。
+ *    【诚实口径】该写法在 Linux 6.12 + 本板的实际行为尚未上板验过，
+ *      属源码级推断。若 CS1 没探到（例如 U-Boot 没把 PC3/PC7 配成 nand0），
+ *      原样贴 dmesg 再定，不要自行加 pinctrl-0 / 改驱动 / 改 nand_ids.c。
+ *
+ *    本轮同样只动本 DTS 一个文件：diy.sh / workflow / .config / 四个散件 /
+ *      U 盘 / saveenv / bootcmd / boot 全不动；dtb 需重产后显式递新 dtb 启动。
+ *
+ *  ★改动18（ECC 两边比对轮，本轮唯一改动）—— 只读探测分区挪到 FIT 槽
+ *    【为什么挪】★改动16 的 512M 落点 [0x20000000, +64M) 经 U-Boot
+ *      nand bad 实测整段被标坏（0x20000000~0x23e00000 连续 32 块），
+ *      mtd read 与 mtd read.raw 五个取样点全读出 8192×0xFF
+ *      （crc b4293435 = 全 FF 页的标准 CRC32），没有真实数据可比。
+ *      唯一验到真实数据的 0x0c600000（crc ea3a85e8）在分区外，
+ *      内核够不着 —— 两边可比集为空，必须先改条件再测。
+ *
+ *    【拍板口径】只读不算碰前 512M。§7（另一窗口口径）的物理目的
+ *      只有「不写」：零擦除、零写入、零 OOB 改动。内核认盘时建的是
+ *      chip 级内存 BBT，全片每个块首字节 OOB 早就被扫过，建不建分区
+ *      不改变这个事实。故「不让固件知道」放宽为「不建可写节点」：
+ *      仅允许一个 read-only 分区映射 0x2000000 起的一段，不建可写节点、
+ *      不加 on-flash-bbt、不写回 BBT，物理零改动。冻结区
+ *      0x0~0x1000000（boot0 三份 + proper + env 0xC00000/0xE00000）
+ *      仍不建任何节点。
+ *
+ *    【落点】FIT 槽 0x2000000（32 MiB）起、6 MiB 到 0x2600000，
+ *      刚好盖住已写入的 FIT image（0x2000000~0x2544000，5,521,408 B）。
+ *      选它的理由：nand bad 表里该区间无条目（孤立坏块在 16~24 MiB、
+ *      0x0c600000、0x17a00000 起），内容确定，且正是拔 U 盘自启那份固件。
+ *      排除 cpio 槽（跨 0x0c600000 坏块，需按 BBT 跳块才拼得回）、
+ *      0x0c600000（在 bad 表里，样本脏）、0x20000000 起（全 FF）。
+ *      0x2000000 = 32 MiB = 16×2 MiB、6 MiB = 3×2 MiB，起止均块对齐；
+ *      unit address 同步写成 partition@2000000，否则 dtc 报
+ *      unit_address_vs_reg。不要顺手保留原 64 MiB 尺寸。
+ *
+ *    【两边口径，写死】
+ *      内核 mtd0 的 offset 0 ≡ NAND 绝对 0x2000000（fixed-partitions 的
+ *      reg 就是相对整片起点的绝对偏移）；U-Boot 侧一律用绝对偏移。
+ *      两边都按普通 ECC 纠正读、线性不跳块：U-Boot 用 mtd read（不要
+ *      用 nand read，help 明写它 skipping bad blocks），内核用 dd 读
+ *      /dev/mtd0 字符设备。两侧都不用 raw：raw 会关掉 ECC，反而把
+ *      「ECC 解码后主数据是否一致」这个命题比歪。
+ *      选中的 6 MiB 不在 bad 表内，两边都不触发跳块 / pad。
+ *      比的是 8192 B 主数据的 crc32 + 前 64 字节；ECC 字节布局本身
+ *      预期不一致（U-Boot 448 B / 24bit@1K vs 内核 ONFI 744 B /
+ *      表项 40bit@1K），两套独立布局，只比主数据、不去对齐 OOB。
+ *
+ *    【验收（只认回显）】显式递本轮新编 dtb（照原链启动等于没改）；
+ *      dmesg 第一眼盯 Bad block table written / Ignoring bad block marker，
+ *      出现即停；并先确认内核 BBT 没把 0x2000000 起那几块判坏
+ *      （判坏会 pad 全 FF 或整块跳过，这轮就白测）。
+ *      两边同绝对偏移各读 1 页 8192 B：crc 相等 = 两套 ECC 解出同一
+ *      主数据、视图同构收口；不等或 uncorrectable = 直接锁 ECC 口径差。
+ *      「内核认 8G 还是 16G」并到同一次 bootm 看，结果只挂账，
+ *      不拿它换算偏移、不写进 mtdparts / root=。
+ *
+ *    红线：只读、不擦不写、不 saveenv、不动 bootcmd、不加 on-flash-bbt、
+ *      冻结区不建可写节点；diy.sh / workflow / .config / 四个散件全不动。
+ *
+ *  编译与运行：
+ *    1) 本文件实际路径 = devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts
+ *       diy.sh 把它 cp 进 target/linux/sunxi/dts/ 供整包编译；
+ *       extract-dtb.yml 把它 cp 进 v6.12 树 arch/arm/boot/dts/allwinner/
+ *       后 cpp + 内核自带 dtc 单出 dtb。旧注释的 mars-a31s 文件名是错的。
+ *    2) OpenWrt 侧 target/linux/sunxi/image/cortexa7.mk 加 Device 块，SOC 填 sun6i-a31s
+ *    3) .config 必须勾 CONFIG_TARGET_ROOTFS_CPIOGZ=y，否则推内存没有 rootfs
+ *       （旧 FEL 设计留档；当前单出 dtb 走 extract-dtb.yml，不依赖此条）
+ *    4) 产物: openwrt-sunxi-cortexa7-*-initramfs-kernel.bin
+ *       sunxi-fel write 0x43000000 <上面的bin> && sunxi-fel bootz 0x43000000
+ *       地址 0x43000000 取自本机 U-Boot 日志 "fatload nand 0 43000000 script.bin"
+ *       ★ 注意：上面第 4 条是旧版设计的历史记录，与板上实测跑通的
+ *         FIT + TFTP 裸 cpio + rdinit 链不符，【不要照它改回去】。
+ *    5) 旧 FEL 设计：全程只写 RAM，断电即恢复原安卓；
+ *       当前链路 = 只读 NAND + 写 RAM，NAND 一个字节不写（见 ★改动18）
+ *
+ *  历史坑（别再踩）：
+ *    x 曾写成 #include "sun6i-a31.dtsi"  -> A31≠A31s，全盘时钟/引脚继承错误
+ *    x 曾写 compatible = "allwinner,sun6i-a31s","allwinner,sun6i-a31" -> 顺序反了
+ *    x 曾写 &mmc0 { status="okay"; non-removable } -> 无卡，内核 panic
+ *    x 曾写 root=/dev/mmcblk0p2 -> initramfs 下根本没有这个设备节点
+ *    x 曾抄 400M/1568M/16G 的 NAND 分区表 -> 本机实为 768M/2560M，照写会覆盖数据
+ *    x NAND 料号曾写 4x H27UBG8T2B / 双通道 / 4 片选 / 页 8192+640 /
+ *      ECC 20bit@1K / ID 4b248889 / chip_cnt=4 —— 全是按早期 fex 猜的，
+ *      拆盖丝印 + READID 6 字节 + ONFI geom 实锤后统一订正为
+ *      29F16B08CCMF2 / 2 CE / 2 die / spare 744（工艺级推断） /
+ *      表项 40 bit@1 KiB（双源坐实）—— 见 ★改动17 与丝印表 §三5
+ *    x uart0 曾写 PH0/PH1 -> 实为 PH20/PH21，照抄会导致内核起来串口全黑
+ *    x LED 曾写 PH2（纯猜）-> 后写 PH09 并标 [A] 级「U-Boot 翻转实测」
+ *      -> 【已翻案】同板同链不可复现；U-Boot 命令行逐条实测为
+ *         PH13 / 高电平亮，本轮以 U-Boot 表为准，并重新板测复核
+ *    x GMAC 组名曾写 gmac_pins_mii（猜）-> ★改动8 官方实为 gmac_mii_pins
+ *    x PHY 供电曾挂自造 3.3V -> ★改动8 改 &reg_dldo1 -> ★改动10 删 core dtsi
+ *      后该标签无定义源，回退 reg_vcc3v3 -> ★改动13 改为本文件自建真轨
+ *      -> ★改动14 整刀回退到 reg_vcc3v3（上一轮记录为「I2C 结构性
+ *         不通」，本轮降级为「那条实现路径当时没跑通」，电要重新测）
+ *    x PHY 型号曾标 RTL8201F / 曾注入 RTL8211E 的 ID -> ★改动15 收回，
+ *      板上真身按丝印表 #8 为 IC+ IP101GA，ID 0x02430C54，
+ *      改回通用 c22 真读 MDIO（不写死型号 ID）
+ *    x 旧写「照抄官方 LED(PH13) 是错的、本机 PH13 是卡刷键」-> 【反了】
+ *      LED 就是 PH13，以 U-Boot 为准。卡刷键真实脚位降级待板测。
+ *    x 旧写「HDMI 是外接 GM7121、不是 SoC 内置、不可照抄 &hdmi」->
+ *      按丝印表 #10【反了】：A31s 主控集成 HDMI 发送器；GM7121 只是
+ *      板上 BSP 日志留档，降级待校准。本文件仍不声明 disp/tv/hdmi，
+ *      这是功能层选择，不是「不可照抄」的硬件结论
+ *    x 曾自造 gmac_mii_pins / s_ir_rx_pin / uart0_ph20_pins 三组
+ *      -> 上游全有，重名致 dtc duplicate_label 中断（★改动11 已删）
+ *    x dd bs=1M 在安卓 toybox 失效 -> 必须 bs=1024，也不认 status=progress
+ *    x 注释里出现 glob 星号斜杠会被 cpp 当成注释结束符提前闭合，
+ *      残留文本变成代码（★改动10 附带修复）—— 本文件注释内不写该串
+ * ============================================================
+ */
+
+/dts-v1/;
+#include "sun6i-a31s.dtsi"          /* [A] 必须是 a31s，不是 a31 */
+/*
+ * ★改动9（编译阻断级修复）：【不要】include "sun6i-a31s-sina31s-core.dtsi"
+ *
+ * 该文件第 43 行自带 "/dts-v1/;"，而本文件第 101 行已有版本声明，
+ * cpp 展开后文件中间又出现版本声明，dtc 直接报错退出：
+ *     Error: sun6i-a31s-sina31s-core.dtsi:43.1-9 syntax error
+ *     FATAL ERROR: Unable to parse input tree
+ * （43.1-9 即第 43 行行首 9 字符 = "/dts-v1/"，已核对上游原文确认）
+ *
+ * 删掉它【不丢任何符号】：
+ *   sun6i-a31s.dtsi            -> 上一行已直接 include（SoC/&pio/&gmac/&ir/&uart0）
+ *   sunxi-common-regulators    -> 本文件自带 reg_vcc3v3 / reg_vcc5v
+ *   &reg_dldo1                 -> ★改动14 已整刀回退，当前无任何引用
+ *   &mdio                      -> 标签本就来自 SoC dtsi，只需补 PHY 子节点
+ *   gmac_mii_pins/s_ir_rx_pin  -> 上游 sun6i-a31.dtsi 原生提供，
+ *                                ★改动11 已删本文件自造的重复附录
+ * 上游那份 dtsi 在主线里也只被 sina31s.dts 一家引用，非公共 SoC 头。
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/sun4i-a10.h>
+
+/*
+ * 注意：KEY_* / LED_FUNCTION_* 这几个宏的头文件路径在内核版本间挪过位置。
+ *   - 6.x : dt-bindings/input/linux-event-codes.h
+ *   - 5.x : dt-bindings/input/input.h
+ * 若编译时报 "KEY_RESTART undeclared"，把下面这行换成 6.x 的那个路径。
+ * 本轮 gpio-keys 已让开（见按键段），KEY_RESTART 暂时全文不引用；
+ *  头文件保留，等板测确认按键脚位、恢复节点时要用。
+ */
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * ★改动16（认盘轮）新增四个头，只为 nfc 节点里的宏服务：
+ *   arm-gic.h                  -> GIC_SPI
+ *   irq.h                      -> IRQ_TYPE_LEVEL_HIGH
+ *   clock/sun6i-a31-ccu.h      -> CLK_AHB1_NAND0(31) / CLK_NAND0(77)
+ *   reset/sun6i-a31-ccu.h      -> RST_AHB1_NAND0(11)
+ * 说明：★改动14 当时删 irq.h 是因为 pmic@34 整段回退后全文再无宏引用；
+ *   本轮重新引入是确有 GIC_SPI / IRQ_TYPE_LEVEL_HIGH 要用，两处不矛盾。
+ * 三个宏名的取值来自主线 dt-bindings 头（U-Boot dts/upstream 同步件逐字核对），
+ *   &ccu 标签来自上游 sun6i-a31s.dtsi（2016 年已切新 CCU binding）。
+ */
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/sun6i-a31-ccu.h>
+#include <dt-bindings/reset/sun6i-a31-ccu.h>
+
+/ {
+    /*
+     * [A] compatible 格式：先"厂商,板名"，再"厂商,SoC名"。
+     * 顺序不能反 —— 内核按这个列表从头匹配 machine desc，
+     * SoC 名放第一位会匹配到 A31 通用项，时钟和引脚全错。
+     */
+    model = "MARS A31s TV Box (inphic-i9)";
+    compatible = "inphic,mars-a31s", "allwinner,sun6i-a31s";
+
+    /*
+     * [A] SDRAM 基址 0x40000000，容量 1GB = 0x40000000
+     * 丝印表 #2/#3：2 颗 K4B4G1646Q-HYK0，合计 1 GB / 32 bit /
+     * DDR3L 1.35 V（兼容 1.5 V）；容量与机身标签 1G 严丝合缝。
+     * 主线内核下 U-Boot 会自行修正实际大小（dram_para_set 已跑通），
+     * 这里声明只是给早启动阶段看的。
+     * 三证：boot0 "dram size=1024" / U-Boot "DRAM: 1 GiB" /
+     *      /proc/iomem 末址 0x7fffffff
+     */
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x40000000 0x40000000>;
+    };
+
+    aliases {
+        serial0 = &uart0;           /* [A] TTL 调试口，必须保留 */
+        ethernet0 = &gmac;          /* [A] 固定 eth0，防止按探测顺序改名 */
+    };
+
+    chosen {
+        /*
+         * [A] 启动参数 —— FEL/initramfs 专用，与 SD/NAND 方案完全不同
+         *
+         *   console=ttyS0,115200 -> 调试串口（PH20/PH21，接 TTL 那个口）
+         *                           实测原厂 bootargs 同值；官方 sina31s
+         *                           stdout-path 也写 115200n8，三处一致
+         *   earlyprintk          -> 内核解压阶段就出字，卡死在 early boot 时能定位
+         *   loglevel=8           -> 全量日志。第一次跑必开，定稿后再降到 4
+         *                           （原厂 Android 用 loglevel=4）
+         *   vmalloc=384M         -> 取自原厂实测 bootargs；/proc/meminfo
+         *                           VmallocTotal=385024 kB 印证
+         *
+         * 【没有 root= 参数，这是故意的】
+         *   rootfs 已经打进内核镜像（initramfs），内核自己挂 rootfs，
+         *   写 root=/dev/xxx 反而会让它去找不存在的设备然后 panic。
+         *   ★ 注意：原厂 Android 是 root=/dev/system init=/init —— 那是
+         *   全志私有 nftl 设备名 + Android init，【绝不可照抄】，
+         *   主线内核没有 nftl 驱动，照抄必卡启动。
+         *   等将来真要落 NAND，再改 ubi.rootfstype=ubi ubi.mtd=X root=ubi0:xxx
+         */
+        bootargs = "console=ttyS0,115200 earlyprintk loglevel=8 vmalloc=384M";
+        stdout-path = "serial0:115200n8";
+    };
+
+    /* ========================================================
+     *  供电与时钟的固定稳压器
+     *  主线 sunxi 驱动（USB PHY / MMC / 音频）会去查这些 supply，
+     *  不声明会刷一堆 "XXX supply not found, using dummy regulator" 的噪声。
+     *  这些是板子上本来就有的固定 3.3V/5V，不是 PMIC 可调轨。
+     *  ★改动14 后：&gmac 的 phy-supply 停在 reg_vcc3v3（本轮功能行不动）。
+     *    这是无 GPIO 的 always-on 假轨，内核账本记 3300mV、物理不动作；
+     *    上一轮的设计口径是「U-Boot 配好、内核不碰」，本轮降级为参考，
+     *    电那块要重新板测，不因旧注释写「原样保持」就免测。
+     *  ★ U-Boot 744 参照（只校口径，不搬节点）：
+     *      &gmac phy-supply = <&reg_dldo1>，
+     *      &reg_dldo1 = 3300000/3300000 uV、name "vcc-gmac-phy"，
+     *      且 CONFIG_AXP_DLDO1_VOLT=3300 是 Kconfig 硬编码；
+     *      &lradc vref-supply = <&reg_aldo3>（avcc 2700~3300）、
+     *      &mmc0 vmmc-supply = <&reg_dcdc1>（vcc-3v0 3000）。
+     *      PMIC 走 P2WI / pmic@68，不是本文件历史试的 TWI1 / pmic@34。
+     *      ALDO1（WiFi）在 U-Boot 侧只有轨名、无电压无使能，【待验】。
+     *    上一轮 regulator_summary 记 1c30000.ethernet-phy 挂在 vcc3v3 下，
+     *    属上一轮记录，本轮回归复核。
+     * ======================================================== */
+    reg_vcc3v3: regulator-vcc3v3 {
+        compatible = "regulator-fixed";
+        regulator-name = "vcc3v3";
+        regulator-min-microvolt = <3300000>;
+        regulator-max-microvolt = <3300000>;
+        regulator-always-on;
+        regulator-boot-on;
+    };
+
+    reg_vcc5v: regulator-vcc5v {
+        compatible = "regulator-fixed";
+        regulator-name = "vcc5v";
+        regulator-min-microvolt = <5000000>;
+        regulator-max-microvolt = <5000000>;
+        regulator-always-on;
+        regulator-boot-on;
+    };
+
+    /* ========================================================
+     *  GPIO 按键 —— 本轮【先让开】，不注册任何按键节点
+     *
+     *  原状（已降级）：旧台账把 key-recovery 写成 PH13 /
+     *  GPIO_ACTIVE_LOW / wakeup-source，依据是 fex [card_boot]
+     *  sprite_gpio0 = port:PH13 与 [boot_init_gpio] gpio_pin_1，
+     *  以及「PH CFG1=0x77133372 / PH DAT=0x00002000」的寄存器读数，
+     *  当时标成 [A] 级并据此警告「不要照抄官方 LED」。
+     *  ★【翻案，2026-12-04】LED 已由 U-Boot 命令行实测定为 PH13；
+     *    U-Boot 744 的 SPL 恰恰是主动把 gpio 237 配输出高来点灯，
+     *    所以同一批寄存器读数完全可以是点灯配置，而不是按键脚。
+     *    「PH13 是卡刷键 / PH09 才是蓝灯 / 不要照抄官方 LED」
+     *    整条降级重查，LED 以 U-Boot 为准。
+     *
+     *  ★ 为什么本轮必须让开：LED 改到 PH13 后，同一 GPIO 两个消费者
+     *    会让 gpio-leds probe 失败或按键失效。按键真实脚位【待验】，
+     *    不能随手编一个写进 DTS，所以本轮不生成 gpio-keys 节点。
+     *  ★ 恢复方法（等板测确认脚位后）：把下面这段原样放回，并把
+     *    gpios 换成实测值；确认 LED 不再占同一脚再恢复。
+     *
+     *     gpio-keys {
+     *         compatible = "gpio-keys";
+     *         autorepeat;
+     *         key-recovery {
+     *             label = "Recovery";
+     *             linux,code = <KEY_RESTART>;
+     *             gpios = <&pio 7 13 GPIO_ACTIVE_LOW>;
+     *             wakeup-source;
+     *         };
+     *     };
+     *
+     *  ★ 本轮【待板测复核】：卡刷键到底在哪个 bank/pin、是否真存在、
+     *    fex 那两行是不是点灯配置 —— 只认回显，不猜、不写死。
+     *    头文件 dt-bindings/input/input.h 暂留（恢复时要用 KEY_RESTART）。
+     * ======================================================== */
+
+    /* ========================================================
+     *  状态 LED —— 蓝灯 = PH13、高电平亮【以 U-Boot 实证为准】
+     *
+     *  ★ WiFi2 第 1 步订正（2026-12-04）：旧注释整段作废。
+     *    原写「[A] 状态 LED 蓝灯 PH09、U-Boot 实测翻转确认、
+     *    mw.l 0x200 亮、fex 三证、PH09 = 233」，并据此把 gpios
+     *    写成 PH09。同一块板、同一条 U-Boot 链后来不可复现，
+     *    U-Boot 命令行逐条实测（一次一条、等回显）给出相反且闭合的结果：
+     *      1) fdt print /leds -> gpios = <0x17 0x07 0x0d 0x00>
+     *         = phandle 23 / bank H / pin 13 / 高有效，
+     *         且无 default-state、无 trigger。
+     *      2) md.l 0x01C2090C 1 -> 00000000（PH_DAT 全低）。
+     *      3) md.l 0x01C20900 1 -> 77777777（PH_CFG1 每脚 4bit 全 7，
+     *         PH8~PH15 都不是 GPIO 输出；只写 DAT 只是改数据锁存，
+     *         引脚根本没驱动 —— 这正是旧「PH09 实测」判读失效的原因）。
+     *      4) 把 PH13 的 bit23:20 配成输出、只拉 DAT bit13
+     *         (0x00002000) -> 灯亮；清 0x00000000 -> 灯灭。
+     *      5) 只拉 bit9 (0x00000200) 即便配成输出也不亮。
+     *      因果闭合：蓝灯 = PH13 (7*32+13 = 237)、GPIO_ACTIVE_HIGH。
+     *      U-Boot 744 另在 SPL 把 237 配输出高（U-Boot 全程亮），
+     *      交班前 board_quiesce_devices() 拉低，注释明写内核表不
+     *      接管这个脚 —— 所以内核必须自己接管 PH13，LuCI/heartbeat
+     *      才真管用。
+     *
+     *  ★ 本轮【待板测复核】，不因旧注释写死就免测：
+     *    - 显式递本轮新编 dtb 后 /sys/class/leds/ 是否出 blue:status；
+     *    - 常亮 / heartbeat / LuCI 开关是否真的驱动 PH13；
+     *    - 若仍不亮，先贴回显再判，不回头改数字猜脚。
+     *  ★ 配套：原 gpio-keys 的 key-recovery 也占 PH13，同一 GPIO 两个
+     *    消费者会冲突；该节点本轮先让开（见上一段注释），「PH13 是
+     *    卡刷键」这条 fex 笔记同样降级重查。
+     *
+     *  红灯：PA/PH/PC/PF/PG/PL 六组扫过全无反应，留 TODO（可能
+     *      PB/PD/PE，或接 AXP221 CHGLED；后者用 axp221-chgled 而非
+     *      gpio-leds）。这一格同样只是旧记录，本轮不写死。
+     * ======================================================== */
+    leds {
+        compatible = "gpio-leds";
+
+        /* ★改动10 的 label 语法修复保留：led_status: status（不含连字符）。
+         *   节点名 status 不变；function/color 生成 sysfs 名 blue:status。 */
+        led_status: status {
+            function = LED_FUNCTION_STATUS;
+            color = <LED_COLOR_ID_BLUE>;
+            gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>;   /* WiFi2: U-Boot 实证 PH13, index 237 */
+            default-state = "on";
+            linux,default-trigger = "heartbeat";
+        };
+    };
+
+    /* ========================================================
+     *  ★改动8/11: 删掉自造的 "ir" 节点内容与自定义 ir_pl4_pin，
+     *  改用官方 sina31s 的写法 —— 只开 &ir 并指向 s_ir_rx_pin。
+     *  &ir 节点本体（compatible / clocks / clock-names / resets /
+     *  interrupts / reg）由上游 sun6i-a31.dtsi 提供，本文件只补 pinctrl
+     *  与 status。s_ir_rx_pin 同样来自上游 r_pio（pinctrl@1f02c00）：
+     *      s_ir_rx_pin: s-ir-rx-pin { pins = "PL4"; function = "s_ir"; };
+     *  与 fex [ir_para] ir_rx = port:PL04<2> 完全吻合。
+     *  电源键码 0x1A, addr 0xFB04；键码表另配 /etc/rc_keymaps，第一阶段可不管。
+     * ======================================================== */
+};
+
+/* ============================================================
+ *  ★改动11: 本文件【不再自定义任何 pinctrl 组】。
+ *
+ *  已核对上游 sun6i-a31.dtsi 原文（编译机 6.12 树），以下三组原生存在：
+ *    pio   (pinctrl@1c20800):
+ *      uart0_ph_pins : uart0-ph-pins { pins = "PH20","PH21"; function = "uart0"; };
+ *      gmac_mii_pins : gmac-mii-pins { 18 根 PA 脚; function = "gmac"; };
+ *    r_pio (pinctrl@1f02c00):
+ *      s_ir_rx_pin   : s-ir-rx-pin   { pins = "PL4"; function = "s_ir"; };
+ *
+ *  原先自造的 uart0_ph20_pins / gmac_mii_pins / s_ir_rx_pin 全部删除：
+ *    - 后两者与上游 label 重名 -> dtc 报 duplicate_label（第三个红点）
+ *    - 自造 IR 组还挂错控制器、function 写错、MII 引脚列表也不对
+ *  引用直接改用上游标签，一个硬件值都没重猜。
+ *
+ *  ★改动14: &pio 的 vcc-pa-supply 也已删除（原本指向 dldo1）。
+ *    PA bank 回到 regulator-dummy，回退轮 1.561043 的
+ *    "supply vcc-pa not found, using dummy regulator" 是预期回归，不是故障。
+ * ============================================================ */
+
+/* ============================================================
+ *  ★改动13 的 &i2c1 / pmic@34 / dldo1 整段【已由 ★改动14 删除】。
+ *
+ *  留档原因（不抹账，且【已降级】）：该刀曾上板 r8359，AXP221 读 ID
+ *  成功但 I2C bus locked 三次独立复现（开机 / bind / rebind），dldo1
+ *  注册失败导致 gmac deferred probe pending。这只能说明「当时在 TWI1
+ *  上靠 Linux I2C 运行时注册 regulator」这条实现路径没跑通；旧注释
+ *  写的「实现层已判定结构性不通 / 证死 / 别贴回来」一律降级为
+ *  【上一轮记录】，本轮电那块要重新板测，不以旧结论免测。
+ *
+ *  ★ U-Boot 744 总线口径对照：U-Boot 侧是 P2WI / pmic@68 /
+ *    x-powers,axp221 + Kconfig 电压 + SPL 板级 axp_init()/axp_set_*；
+ *    内核历史试的是 TWI1 / i2c@1c2b000 / pmic@34 / axp20x 运行时注册。
+ *    两条总线、两个阶段、两套驱动，不能互相推「行 / 不行」。
+ *
+ *  当前状态（本轮功能行不动）：&i2c1 保持上游 sun6i-a31.dtsi 默认
+ *  status = "disabled"，本文件不写任何 &i2c1 覆盖段、不写任何 PMIC
+ *  节点、不写 vcc-pa-supply，也不 include axp22x.dtsi 或 core dtsi。
+ *  上一轮板上 DT 级记录：i2c@1c2b000/status = disabled，
+ *  pmic@34 与 supply 属性均无匹配 —— 本轮回归复核。
+ *
+ *  ★改动14 同时删掉了只为 pmic@34 的 IRQ_TYPE_LEVEL_LOW 引入的 irq.h，
+ *  全文再无该宏引用；本轮 ★改动15 也不重新引入。
+ * ============================================================ */
+
+/* ============================================================
+ *  UART0 —— 调试串口
+ *  [A] 必须 okay，否则内核起来后一片黑
+ *  ★改动1/11：最终 pinctrl-0 = <&uart0_ph_pins>（上游 sun6i-a31.dtsi
+ *    原生组，pins = "PH20","PH21" / function = "uart0"）。
+ *    自造 uart0_ph20_pins 已删（★改动11），避免留下悬挂引用。
+ *    依据 fex [uart_para] + /proc/iomem "sw_serial" 双证
+ * ============================================================ */
+&uart0 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&uart0_ph_pins>;                   /* ★改动11: 上游实名 */
+    status = "okay";
+};
+
+/* ============================================================
+ *  GMAC —— 百兆以太网
+ *
+ *  [A] 实测依据：
+ *      /sys/class/mdio_bus/        -> stmmac-0
+ *      /sys/bus/mdio_bus/devices/  -> stmmac-0:01   ← PHY 地址 = 1
+ *      /proc/iomem "01c30000-01c31054 : sunxi_gmac" 印证基址
+ *      fex [gmac_para] gmac_interface=1 (MII，16 根数据线，非 RMII)
+ *                      gmac_power = "axp22_dldo1"
+ *      U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54  → PHYID 0x02430C54
+ *  [B] 官方 sina31s-sdk.dts 同款写法：
+ *      pinctrl-0 = <&gmac_mii_pins> / phy-mode = "mii" /
+ *      phy-handle = <&phy1>
+ *
+ *  phy-supply 沿革（四轮，当前停在 ★改动14）：
+ *    ★改动8 指 &reg_dldo1 → ★改动10 删 core dtsi 后标签悬挂，
+ *    临时回退 reg_vcc3v3 → ★改动13 本文件自建 &reg_dldo1 真轨
+ *    → ★改动14 整刀回退到 &reg_vcc3v3。
+ *    官方 sun6i-a31.dtsi 的 gmac 根本不写 phy-supply，整份 dtsi 无
+ *    vcc3v3 / reg_vcc —— 本行是板级额外加的假轨，不是上游必需项。
+ *    回退理由与板上结果见文件头 ★改动14，此处不重复。
+ *
+ *  39.899343 "Failed to reset the dma" 是回退轮老基线红点（非新故障）：
+ *    stmmac_init_dma_engine() 调 stmmac_reset() → dwmac_dma_reset() 写
+ *    DMA_BUS_MODE_SFT_RESET 后 readl_poll_timeout(10ms, 200ms) 等自清超时。
+ *    官方 stmmac_main.c:1228 设 mac_requires_rxc = true。根因未坐实，
+ *    ★改动15 先修「绑错驱动」这一个变量。
+ *
+ *  若 ifconfig eth0 up 报 "PHY connection failure"，【一次只动一个变量】：
+ *    1) 确认 gmac_mii_pins 由上游 sun6i-a31.dtsi 提供（★改动11 已核对原文）
+ *    2) 才去试 phy-mode = "rmii" + rmii 引脚组
+ *    3) 查 PHY 是否被内核挂起（对照 U-Boot 的 BMCR 3100 / BMSR 786D）
+ *       ★改动10 附带修复：原写法含 glob 星号斜杠，会被 cpp 当成注释结束符
+ *       提前闭合本注释块，残留文本变成代码，又是下一个语法红点。
+ * ============================================================ */
+&gmac {
+    pinctrl-names = "default";
+    pinctrl-0 = <&gmac_mii_pins>;                   /* ★改动8: 官方实名 */
+    phy-mode = "mii";                               /* [A] 16 根数据线 = MII */
+    phy-handle = <&phy1>;                           /* ★改动8: 与官方标签对齐 */
+    phy-supply = <&reg_vcc3v3>;                     /* ★改动14: 回退到假轨/上游基线 */
+    status = "okay";
+};
+
+/*
+ * ★改动10/11: 全文【唯一】的 &mdio 块与 phy1 定义。
+ *   &mdio 标签由上游 sun6i-a31.dtsi 的 gmac 节点内提供，且已自带
+ *   #address-cells / #size-cells（compatible = "snps,dwmac-mdio"），
+ *   本文件不再重复声明，只补 PHY 子节点。
+ *   官方 sina31s-sdk.dts 与本机实测同写 reg = <1>，两源互证。
+ */
+&mdio {
+    phy1: ethernet-phy@1 {
+        reg = <1>;                                  /* [A] 实测地址，非 0 */
+        /*
+         * ★改动15（本轮唯一改动，替代 ★改动12）：
+         *   ★改动12 写 "ethernet-phy-id001c.c915" 是【错的】——
+         *   那是 Realtek RTL8211E 千兆的 ID，且 DT 带该串时内核走
+         *   phy_device_create() 直接注入、不读硬件 MDIO
+         *   （官方 v6.12.119 fwnode_mdio.c / phy_device.c 逐字实锤）。
+         *   U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54 才是板上真值
+         *   → PHYID 0x02430C54 = IC+ IP101A / IP101G（10/100 MII）。
+         *
+         *   改回通用 c22：官方 of_mdiobus_child_is_phy() 认该串 →
+         *   fwnode_mdiobus_register_phy() 里 fwnode_get_phy_id() 对 c22
+         *   返回 -EINVAL → 走 get_phy_device() 真读 MII_PHYSID1/2，
+         *   顺带把「内核阶段 MDIO 通不通」一起验了。
+         *   （整行删掉 compatible 等价，但留 c22 更贴近上游写法。）
+         *
+         *   期望绑到 icplus.c 的 "ICPlus IP101A" 或 "ICPlus IP101G"，
+         *   两者由 ip101a_g_has_page_register() 写 reg20 探测区分，不预判。
+         *   详细证据链、验收口与诚实代价见文件头 ★改动15。
+         */
+        compatible = "ethernet-phy-ieee802.3-c22";
+    };
+};
+
+/* ============================================================
+ *  ★改动8/11: IR —— 官方写法。
+ *  s_ir_rx_pin 由上游 sun6i-a31.dtsi 的 r_pio (pinctrl@1f02c00) 提供，
+ *  本文件删掉自造同名组后，该引用自动落到正确节点。
+ * ============================================================ */
+&ir {
+    pinctrl-names = "default";
+    pinctrl-0 = <&s_ir_rx_pin>;                     /* ★改动8: 官方组名 */
+    status = "okay";
+};
+
+/* ============================================================
+ *  USB —— WiFi 的生命线
+ *
+ *  以丝印版为准：#7 板上是 RTL8188ETV / USB 2.0（40.000 MHz 晶振），
+ *  接口形态【按丝印表定为 USB】，删掉「8189ETV 走 SDIO」的并列假设。
+ *  ★ 但【板上枚举仍是待验】：0bda:0179 从没枚举过，差 lsusb 一行；
+ *    与 dmesg 互不依赖，可同批发。丝印定型号/接口，不等于枚举已跑通。
+ *  ★ 丝印表 §三4 反证：旧日志只有 rtl8189es 的 module init、无 probe
+ *    无 wlan0 —— SDIO 驱动认不到 USB 芯片，正与 USB 版 8188ETV 自洽。
+ *  USB 靠枚举本来不需要 DTS 节点（本轮也不加）。
+ *  fex wifi_usbc_id=1 与「日志里 WiFi 在总线 1」是资料侧线索，不是实证。
+ *  官方 sina31s 也开 ehci0/ehci1/ohci1；本文件多开 ohci0。
+ *
+ *  VBUS：fex [usbc0]/[usbc1] usb_drv_vbus_gpio 为空的资料侧记录是
+ *      「PMU 直供」，只有 [usbc2] 用 PC27；本文件 USB0/1 常开 5V
+ *      是【上一轮绿基线的做法】，功能行本轮一字不动。
+ *  ★ 电那块降级重测（本轮重点之一）：
+ *      旧写「若 lsusb 看不到 0179，九成是 ALDO1 没开」「双轮都没有
+ *      枚举行 → 内核是否建模 DLDO1 这个变量已排除」，这类百分之百
+ *      肯定的话一律降级为【上一轮推断】，不作免测依据。
+ *      U-Boot 744 参照：reg_aldo1 在 axp22x.dtsi 里只有轨名，无电压
+ *      约束、无 always-on、无 supply 引用，defconfig 也没有
+ *      CONFIG_AXP_ALDO1_VOLT —— WiFi 那路电在 U-Boot 侧同样是空壳。
+ *      ALDO1 是原有缺口、【待验】；硬件有没有电从没量过（万用表
+ *      用户已否决），不写「没电」也不写「已排除」。
+ *      P2WI 0x68 与 TWI1 0x34 两套总线口径各查各的，见文件头台账。
+ * ============================================================ */
+&usbphy {
+    status = "okay";
+    usb1_vbus-supply = <&reg_vcc5v>;                /* [A] PMU 直供 */
+};
+
+&ehci0 { status = "okay"; };    /* [A] USB 通道 0 高速 */
+&ohci0 { status = "okay"; };    /* [A] USB 通道 0 全速（本文件额外开的） */
+&ehci1 { status = "okay"; };    /* [A] USB 通道 1 高速 —— WiFi 在这条上 */
+&ohci1 { status = "okay"; };    /* [A] USB 通道 1 全速 */
+
+/* ============================================================
+ *  以下硬件，本阶段【故意不写】，留档说明原因，免得以后又有人加回来
+ * ============================================================
+ *
+ *  【nand / nandc 控制器 + 分区表】—— ★改动16 起已写「认盘」最小节点
+ *     历史口径（FEL 阶段）是「一行都不写」，原因是主线 sunxi-nand 挂上扫描
+ *     可能触发擦写/坏块表更新，毁掉原安卓。这条风险现在有了更具体的实锤：
+ *     板上 0x0c600000 曾出现「首次写入不跳、首次物理断电冷启动读才跳」
+ *     的写/读 BBT 视图不一致，内核若在 attach 时把重建的 BBT 写回 NAND，
+ *     下次冷启动就会复现 initrd 错位（Initramfs unpacking failed）。
+ *     故始终只补描述、不写 NAND：控制器节点 + read-only 探测分区，
+ *     不建可写分区、不擦不写、不加 on-flash-bbt、不写回 BBT。
+ *
+ *     【冻结 + 冗余带，★改动18 放宽后的当前口径】
+ *       只读不算碰前 512M：零擦除、零写入、零 OOB 改动。内核认盘时
+ *       建的是 chip 级内存 BBT，全片块首 OOB 早已被扫过，建不建分区
+ *       不改变这个事实；故原「0~512M 整段不建节点、不让固件知道」
+ *       放宽为「不建可写节点」，仅允许一个 read-only 分区映射
+ *       0x2000000 起 6 MiB（FIT 槽），用于两边 ECC 主数据比对。
+ *       冻结区 0x0~0x1000000 仍不建任何节点：
+ *         boot0 多份备份落在 0/1/2/4M（U-Boot sunxi_nand_spl.c boot_offsets）
+ *         固化 env 主备在 0xc00000 / 0xe00000（saveenv 回显）
+ *         安卓 fex 的 bootloader + env 是 0~16M / 16~32M
+ *       FIT 槽 0x2000000(32M) / cpio 槽 0x4000000 起 / 首次擦除上界
+ *       0x14000000 / 旧数据标记片起点 0x17a00000 —— 除 FIT 槽那一个
+ *       read-only 视图外，其余全部仍不给设备号、不建可写节点。
+ *       ★改动16 原落点 0x20000000(512M) 起 64M 已废弃：nand bad 实测
+ *       0x20000000~0x23e00000 连续 32 块全被标坏、读出全 FF，空比对。
+ *
+ *     【不照抄安卓 11 区】bootloader 16M / env 16M / boot 16M /
+ *       system 768M / misc 16M / recovery 32M / private 16M / databk 128M /
+ *       data 2560M / cache 32M(★非512M) / UDISK 剩余(约 9714M) —— 这套
+ *     只作历史留档。原安卓 4.4 数据未删未格式化，那片是全志私有 OOB 标记，
+ *     一擦就出事；最终固件布局留到「刷写」轮按当时稳定 BBT 视图重新选址。
+ *     ★改动18 的 FIT 槽落点同样只是比对轮的临时视图，不是定案。
+ *
+ *     【BBT 视图会变，别拿当前 nand bad 表挑「干净区」】
+ *       0x0c600000 从「表中没有」到「稳定有」就是实例，且 marker 的写入
+ *       时刻与责任方经核实不可确证（无 markbad / 无 scrub / 无 OOB 解析记录）。
+ *       首次物理断电冷启动只是「写/读视图不一致」的首次观察分界，
+ *       不是已确证的 marker 写入触发点。
+ *
+ *  【mmc0 / SD 卡槽】—— ★改动7：卡槽硬件在，但无卡，本阶段仍不声明
+ *     日志 "mmc 0 cmd 8 timeout" = 无卡响应；fex sdc_used=1 + PA4 CD 脚。
+ *     官方 sina31s-sdk.dts 同写 cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>（PA4）。
+ *     声明它会让内核轮询空卡槽，rootfs 找不到直接 panic。
+ *     等落 NAND / 插 SD 启动再开：
+ *       &mmc0 { vmmc-supply = <&reg_dcdc1>; bus-width = <4>;
+ *               cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>; status = "okay"; };
+ *
+ *  【mmc1 / SDIO】—— fex 标 sdc_isio=1（PG00~PG05）。WiFi 按丝印表
+ *     #7 已定为 USB 2.0 的 RTL8188ETV，SDIO WiFi 的假设收回；但本机
+ *     该总线到底挂了什么仍未知，等原厂 DTB 出来再定，不写死。
+ *
+ *  【disp / hdmi / tv / lcd】—— 本文件仍【不声明】，功能行不动
+ *    ★ 按丝印表 #10 订正硬件口径：HDMI Type-A 母座，A31s 主控集成
+ *      HDMI 发送器（主控内置）。旧注释「外接 GM7121 编码器 / 不是
+ *      SoC 内置 / 不可照抄 &hdmi / 写了也不出图」整条【降级为板上
+ *      记录】，不再当硬件结论。
+ *      留档：fex tv_module_name="gm7121"；U-Boot 日志 output_type=3 /
+ *      mode=5 / "[TV] gm7121_module_init finish!" —— 只说明当时 BSP
+ *      走过这条路径，待原厂 DTB / 板上回显校准，不据此推翻丝印。
+ *    ★ U-Boot 744 自己开了 &hdmi { status="okay"; } 与 &hdmi_out，
+ *      内核这张表没开；两边不共用一张 dtb（见台账 d 条）。是否要给
+ *      内核补 HDMI 节点属后续独立一轮，本轮不碰。
+ *      调试期只用 TTL 串口（PH20/PH21）。
+ *
+ *  【codec / spdif / lradc 按键】—— 官方 sina31s 有，本机未验证
+ *     fex 里 audio/lradc 相关段未实锤，第二阶段再验，先不加。
+ *
+ *  【BT / RTL8723BS】—— 后补
+ *     fex bt_uart_id=2 -> UART2 (PG06/PG07)。日志有 rtk_btusb，
+ *     走 USB 枚举，DTS 零节点，只需 .config 勾 kmod-btrtl + 固件。
+ *
+ *  【AP6181 / 触摸屏 / 摄像头 / 3G / G-sensor】—— 空贴或未装配
+ *     fex 里 rtp/ctp/lcd/vip/3g/gsensor 全 used=0，一个字都不要加。
+ *
+ *  【AXP221 全部 regulator 轨】—— 本文件【仍完全不声明】PMIC 节点，
+ *    功能行本轮一字不动；下面只是把 U-Boot 744 的校准口径备注进来。
+ *
+ *    总线：U-Boot 侧 = P2WI / pmic@68 / x-powers,axp221；
+ *          fex 侧 = TWI1 / 0x34（资料记录，待板测复核）。两套别混。
+ *    轨名 / 电压（U-Boot 文本，仅作对照）：
+ *      dldo1  = "vcc-gmac-phy" 3300000 uV（CONFIG_AXP_DLDO1_VOLT=3300）
+ *      aldo3  = "avcc" 2700000~3300000 uV / always-on
+ *      dcdc1  = "vcc-3v0" 3000000 uV / always-on
+ *      dcdc2  = "vdd-gpu"；dcdc3 = "vdd-cpu" / always-on
+ *      dcdc4  = "vdd-sys-dll" / always-on
+ *      dcdc5  = "vcc-dram" 1500000 uV / always-on
+ *      dc5ldo = "vdd-cpus" 700000~1320000 uV
+ *      aldo1  = 只有轨名，无电压 / 无 always-on / 无引用 —— 【待验】
+ *    旧写「U-Boot 已按 script.bin 配好七路电压、内核不注册就不会
+ *      late_init 关掉」是【上一轮设计口径】，降级为参考，本轮电那块
+ *      重新板测，不因旧注释写死就免测。
+ *    旧写「★改动13 那套已上板证死，别贴回来」同样降级：只说明那条
+ *      实现路径当时没跑通，不等于 PMIC 建模一律不行。
+ *    ALDO1（fex wifi_power）是原有缺口，硬件有没有电【待验】；
+ *      DLDO1 / ALDO1 都别在没回显前手写进 DTS。
+ *
+ *  【红灯 GPIO】—— TODO
+ *     六组扫过无反应 + /sys/class/leds 不存在。要么在 PB/PD/PE，
+ *     要么接 AXP221 CHGLED（插 USB 充电时若亮/闪即是，届时用
+ *     axp221-chgled 而非 gpio-leds）。
+ * ============================================================
+ */
+
+/* ============================================================
+ *  ★改动11: 【原「自定义 pinctrl 附录」整块已删除】
+ *
+ *  这里曾有 &pio { gmac_mii_pins / s_ir_rx_pin } 两组自造定义，
+ *  是 ★改动9 删掉 core dtsi 时「怕丢符号」补上的，结果补成了重复：
+ *    - gmac_mii_pins / s_ir_rx_pin 与上游 sun6i-a31.dtsi 的 label 重名
+ *      -> dtc checks 阶段 duplicate_label（第三个红点 + 排队的一颗）
+ *    - 自造 IR 组挂在 pio 而非 r_pio、function 写成 "ir" 而非 "s_ir"
+ *    - 自造 MII 引脚列表与上游不符
+ *  上游原文已核实：这两组 label 名与我们的引用逐字一致，故
+ *    &gmac { pinctrl-0 = <&gmac_mii_pins>; }  不改
+ *    &ir   { pinctrl-0 = <&s_ir_rx_pin>;  }  不改
+ *  删除自造定义后，引用自动落到上游正确节点。
+ *
+ *  ★改动13 曾给 &pio 补过 vcc-pa-supply（supply 属性，不是引脚组），
+ *  ★改动14 已一并删除，当前本文件无任何 &pio 覆盖段。
+ *
+ *  【不要再往这里加自定义引脚组】—— 需要新组时先查上游
+ *  arch/arm/boot/dts/allwinner/sun6i-a31.dtsi 的 pio / r_pio 节点。
+ * ============================================================ */
+
+/*
+ * ★改动10 记录：附录里原先那份 &mdio + phy1 已删除。
+ *   它和 GMAC 章节的 &mdio 构成 duplicate label "phy1" +
+ *   duplicate node "ethernet-phy@1"，是删 core dtsi 时的收尾残留。
+ *   全文现在只在 GMAC 章节保留一份，&mdio 标签由上游 SoC dtsi 提供。
+ *
+ * ===== 配套：OpenWrt 侧（不进 DTS）=====
+ * /etc/config/network 里写死 eth0 MAC（★改动5）：
+ *   config device
+ *       option name 'eth0'
+ *       option macaddr '1E:47:EC:5F:E9:D9'
+ * 原因：FEL 启动不跑原厂 U-Boot 的 SID 烧录逻辑，eth0 MAC 可能每次变。
+ *
+ * ===== 下轮上板注意（★改动15 轮）=====
+ * - DTS 改过 → fdt-1 的 crc32 / sha1 必然不再是回退轮的
+ *   160ad042 / efb7d0a272bbb1b6a1a9b65f9bc17a07e952fee6；
+ *   iminfo 仍应 hash OK，若 hash 没变 = 编进了缓存旧 dtb，别往下走。
+ * - bootm 的 SIZE 用本轮 tftpboot 回显的 Bytes transferred，
+ *   别复用回退轮的 0xE1EF800；FIT 与裸 cpio 必须同轮全换。
+ * - U-Boot 环境变量断电全失，整条重敲；编译日志顺手核
+ *   503-backports-adapt-stable-wireless-apis.patch 已应用、
+ *   不再出现删 shim 的 999；sdcard boot.scr 红点照红照收。
+ * - 关机前另存完整串口日志，U-Boot mii 只读轮锚点
+ *   （PHYID 0x02430C54 / BMCR 3100 / BMSR 786D / reg16 0000）
+ *   与本轮 fdt hash 一起记，别和 r8359 / 回退轮混用。
+ */
+
+/* ============================================================
+ *  ★改动16（认盘轮基线）—— NAND 控制器 + 只读探测分区
+ *  ★改动17 在此基线上只把 nand@0 的 reg / allwinner,rb 改成 <0 1> 双 CS 数组，
+ *    其余一字不动；★改动18 再把 partition 落点从 512M 挪到 FIT 槽
+ *
+ *  为什么挂在根 '/' 下而不是 &soc：
+ *    主线 sun6i-a31.dtsi 里没有 nfc 节点、也没有 nand 引脚组，用 &soc
+ *    还要赌上游 label 与节点路径；根下的直接子节点同样由 of_platform
+ *    建 platform_device（本文件 reg_vcc3v3 就是这么挂的），reg 用绝对
+ *    物理地址，效果等价且少一个依赖。
+ *
+ *  ★改动18：只读探测分区由 512M 落点挪到 FIT 槽 0x2000000 起 6 MiB，
+ *    只为让内核能读到「U-Boot 写进 NAND 的固件」做两边 ECC 主数据比对。
+ *    仍 read-only、不擦、不写、不建可写分区、不加 on-flash-bbt；
+ *    冻结区 0x0~0x1000000 不给设备号。理由与验收见文件头 ★改动18。
+ * ============================================================ */
+/ {
+    nfc: nand@1c03000 {
+        compatible = "allwinner,sun4i-a10-nand";
+        reg = <0x01c03000 0x1000>;
+        interrupts = <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&ccu CLK_AHB1_NAND0>, <&ccu CLK_NAND0>;
+        clock-names = "ahb", "mod";
+        resets = <&ccu RST_AHB1_NAND0>;
+        reset-names = "ahb";
+        #address-cells = <1>;
+        #size-cells = <0>;
+        status = "okay";
+
+        /*
+         * ★改动17：单封装 2 CE / 2 die 归【同一个】nand_chip 管 ——
+         *   reg = <0 1> 是 CS0+CS1 两个片选的数组，allwinner,rb = <0 1>
+         *   是对应的 RB0(PC6)+RB1(PC7)；不是两个子节点，也不是两颗独立芯片。
+         *   旧注释「四片选里的 CS0」是按 4 颗 H27UBG8T2B 写的，已按拆盖丝印
+         *   29F16B08CCMF2（2 CE）订正。认盘轮不读数据、不写 ECC 参数。
+         *   驱动把 nsels(=2) 当 nand_scan_ident 的 maxchips → 单一 16 GiB MTD，
+         *   第二 die 在 +0x200000000，与 U-Boot 地址空间同构，校验不用换算。
+         *   证据链与诚实口径见文件头 ★改动17。
+         */
+        nand@0 {
+            reg = <0 1>;
+            allwinner,rb = <0 1>;
+
+            partitions {
+                compatible = "fixed-partitions";
+                #address-cells = <1>;
+                #size-cells = <1>;
+
+                /*
+                 * ★改动18：FIT 槽 0x2000000（32 MiB）起、6 MiB 到 0x2600000，
+                 * 刚好盖住已写入的 FIT image（终点 0x2544000），只读。
+                 * 内核 mtd0 的 offset 0 ≡ NAND 绝对 0x2000000；
+                 * U-Boot 侧比对一律用同一绝对偏移，两边都线性不跳块。
+                 * 起止均为 2 MiB 擦除块整倍数（16 块 / 3 块）；
+                 * 冻结区 0x0~0x1000000 不建节点，其余前 512M 仍留白。
+                 * 此落点只是 ECC 比对轮的临时视图，不是最终固件布局。
+                 */
+                partition@2000000 {
+                    label = "nand-recce";
+                    reg = <0x02000000 0x00600000>;
+                    read-only;
+                };
+            };
+        };
+
+    };
+};
+
+/* ============================================================
+ *  ★ WiFi2 第 1 步 落笔范围（2026-12-04，只此一步，不与后续步骤并行）
+ *
+ *  本轮改动：
+ *    1) 文件头 / 各段注释：按 u-boot31 @ nand-744-40bit (584c4df)
+ *       校准轨名、电压、总线口径、LED 脚位；把所有「实锤 / 已证死 /
+ *       结构性不通 / 已排除 / 不要改」降级为「上一轮记录」，
+ *       并写明本轮必须重新板测的清单（见文件头台账第 5 条）。
+ *    2) leds 节点：gpios 由 PH09 改为 PH13（U-Boot 实证，高电平亮）。
+ *    3) gpio-keys 节点：本轮让开不注册（原 key-recovery 占 PH13，
+ *       与 LED 冲突；按键真实脚位待板测，段内留了恢复方法）。
+ *
+ *  ★ 本版（按丝印表订正后）与上一版相比【只改注释】，功能行逐字相同：
+ *    仍是 LED PH13 + 让开 gpio-keys 两处，无第三种变化。丝印表 7 处
+ *    口径收敛全部落在注释里（见台账第 6 条），没有新增任何节点、属性、
+ *    include 或 supply 引用；NAND 完成品与网口绿基线不受影响。
+ *
+ *  本轮【逐字未动】的功能行：nand@1c03000 控制器与只读探测分区、
+ *  &gmac / &mdio / phy1(c22) / &uart0 / &ir、&usbphy 与
+ *  ehci0/ohci0/ehci1/ohci1、reg_vcc3v3 / reg_vcc5v 两条假轨、
+ *  memory / aliases / chosen / 全部 include 与 /dts-v1/。
+ *  NAND 完成品与网口绿基线不受影响。
+ *
+ *  后续步骤（本轮不做，等本步确认后一步一步来）：
+ *    第 2 步：叠加 WiFi 的 .config 与 diy.sh 两处（只添加，不改
+ *             nand 那一块的原版功能）；
+ *    第 3 步：重编单 dtb 并替换设备上那张带 nand 节点的表，
+ *             同时把 extract-dtb.yml 的 ref 跟上当前分支。
+ * ============================================================ */

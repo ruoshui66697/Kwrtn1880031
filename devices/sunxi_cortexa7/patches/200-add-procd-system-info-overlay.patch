@@ -1,0 +1,44 @@
+--- /dev/null
++++ b/package/system/procd/patches/200-system-info-overlay.patch
+@@ -0,0 +1,41 @@
++--- a/system.c
+++++ b/system.c
++@@ -331,6 +331,29 @@
++ 	return (b * (unsigned long long) bs + 1024/2) / 1024;
++ }
++ 
+++static const char *
+++system_storage_path(void)
+++{
+++	FILE *m = fopen("/proc/self/mounts", "r");
+++	char line[256], dev[128], mp[128], fs[64];
+++	int root_tmpfs = 0, overlay_ubifs = 0;
+++
+++	if (!m)
+++		return "/";
+++
+++	while (fgets(line, sizeof(line), m)) {
+++		if (sscanf(line, "%127s %127s %63s", dev, mp, fs) != 3)
+++			continue;
+++		if (!strcmp(mp, "/") && !strcmp(fs, "tmpfs"))
+++			root_tmpfs = 1;
+++		else if (!strcmp(mp, "/overlay") && !strcmp(fs, "ubifs"))
+++			overlay_ubifs = 1;
+++	}
+++	fclose(m);
+++
+++	return (root_tmpfs && overlay_ubifs) ? "/overlay" : "/";
+++}
+++
++ static int system_info(struct ubus_context *ctx, struct ubus_object *obj,
++                 struct ubus_request_data *req, const char *method,
++                 struct blob_attr *msg)
++@@ -347,7 +370,7 @@
++ 	int i;
++ 	struct statvfs s;
++ 	const char *fslist[] = {
++-		"/",    "root",
+++		system_storage_path(), "root",
++ 		"/tmp", "tmp",
++ 	};
++ 
