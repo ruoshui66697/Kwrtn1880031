@@ -1,15 +1,21 @@
 #!/bin/sh /etc/rc.common
 # APPX 热切测试固件 —— kexec 切换到 U 盘自带的新内核 + 新 dtb
 #
-# 目的：绕开 U-Boot 第三参数（钉死 NAND 旧 dtb），开机后由 Linux
-#       用户态 kexec 从 U 盘 FAT 分区读新 uImage + 新 dtb 热切换。
+# 目的：绕开 U-Boot 第三参数（钉死 NAND 旧 dtb），由 Linux 用户态
+#       kexec 从 U 盘 FAT 分区读新 uImage + 新 dtb 热切换。
 #       全程不写 NAND、不碰 U-Boot / ENV、不拆机。
+#
+# ★ 手动模式（APPX-2）：开机绝不自动热切。
+#   先正常进 U 盘固件、确认网口在，再由 SSH 手动执行
+#       /etc/init.d/95-kexec-switch start
+#   才会切到新 dtb。boot() 只打一行日志，不调用 start。
+#   这样任何一次重启都能停在可控状态，不会因网口起不来反复重来。
 #
 # 红线：网口供电链不动；本脚本不碰 eth0 / /etc/config/network。
 #
 # 失败可恢复：
 #   - 新内核起不来 -> 断电重启，U 盘照旧走 U-Boot 原链起旧固件；
-#   - 想停用热切   -> SSH 删 /etc/kexec-switch.enable，再重启即可。
+#   - 想停用热切   -> SSH 删 /etc/kexec-switch.enable 即可（start 会直接跳过）。
 #
 # 防循环：kexec 后的第二内核 cmdline 带 kexec_test=1 标记，
 #         检测到该标记就不再发起第二次 kexec。
@@ -130,7 +136,8 @@ start() {
 }
 
 boot() {
-    # OpenWrt 开机完成后触发； Sleep 几秒让 netifd / 文件系统稳定
-    sleep 8
-    start
+    # ★ 手动模式：开机不热切。仅留一行日志，便于确认脚本在 rootfs 里。
+    #   需要切换时由 SSH 显式执行： /etc/init.d/95-kexec-switch start
+    logger -t kexec-switch "boot: manual mode, auto kexec disabled; run 'start' by hand"
+    return 0
 }
