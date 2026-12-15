@@ -1342,3 +1342,70 @@
  *    第 3 步：重编单 dtb 并替换设备上那张带 nand 节点的表，
  *             同时把 extract-dtb.yml 的 ref 跟上当前分支。
  * ============================================================ */
+
+/* ============================================================
+ *  ★ APPX 轮（2026-12-15）—— P2WI / AXP221s 只读 PMIC 节点
+ *
+ *  【本轮唯一功能改动】在 &p2wi 下加 AXP221 节点，让内核能
+ *  通过 sysfs 读出各路真实电压（dcdc2/dcdc3/dcdc5/dldo1 等），
+ *  用来回答「开机定档温度是不是 CPU 电压档位造成的」。
+ *
+ *  ★★ 网口供电红线（一个字都不动）★★
+ *    - &gmac 的 phy-supply 仍是 &reg_vcc3v3，【不】改成 dldo1；
+ *    - &pio 不写 vcc-pa-supply；
+ *    - reg_vcc3v3 / reg_vcc5v 两条假轨原样保留；
+ *    - 历史失败路径（★改动13 的 TWI1 / pmic@34 / dldo1 真轨）
+ *      本轮【不恢复】—— 那次 I2C bus locked + gmac deferred
+ *      probe 就是改供电链引起的，这次把 PMIC 当纯只读数据源，
+ *      与网口供电完全解耦：即使 PMIC probe 失败，网口照常。
+ *
+ *  【为什么走 P2WI 而不是历史上的 TWI1】
+ *    U-Boot 744 的 axp_init() 就是走 P2WI / pmic@68 / axp221
+ *    读 ID 成功；主线 6.12 的 sun6i-a31.dtsi 里 &p2wi 节点自带
+ *    #address-cells / #size-cells 与 s_p2wi_pins(PL0/PL1)，
+ *    本文件只把它 status 改 okay 并挂 pmic@68，不碰引脚定义。
+ *    历史上失败的是 TWI1/PH16-17/pmic@34 那条，两条总线不共用。
+ *
+ *  【只读保证】各路 regulator 只声明 regulator-name，不加
+ *    always-on、不加 min/max 约束、不设任何 consumer 引用，
+ *    不 include axp22x.dtsi 全套轨（那样会带 interrupt/gpio/adc
+ *    等一堆 MFD 子设备）。本节点目的仅是让 axp20x 驱动 probe
+ *    后用 debugfs / sysfs 暴露寄存器与轨电压，供诊断脚本采集。
+ *
+ *  【失败隔离】若 P2WI 在内核侧 probe 失败，最坏结果是
+ *    「读不到电压」，不影响 eth0 / WiFi / NAND / 启动链；
+ *    且本固件走 kexec 热切，断电重启即回原链，零 NAND 写入。
+ * ============================================================ */
+&p2wi {
+    status = "okay";
+
+    axp221: pmic@68 {
+        compatible = "x-powers,axp221";
+        reg = <0x68>;
+
+        regulators {
+            compatible = "x-powers,axp221-regulators";
+
+            /* 只读：仅给轨名，不加电压约束 / always-on / consumer */
+            reg_dcdc1: dcdc1 { regulator-name = "dcdc1"; };
+            reg_dcdc2: dcdc2 { regulator-name = "dcdc2"; }; /* VDD_GPU */
+            reg_dcdc3: dcdc3 { regulator-name = "dcdc3"; }; /* VDD_CPU */
+            reg_dcdc4: dcdc4 { regulator-name = "dcdc4"; };
+            reg_dcdc5: dcdc5 { regulator-name = "dcdc5"; }; /* DDR 1.5V */
+            reg_dc5ldo: dc5ldo { regulator-name = "dc5ldo"; };
+            reg_aldo1: aldo1 { regulator-name = "aldo1"; }; /* WiFi 轨 */
+            reg_aldo2: aldo2 { regulator-name = "aldo2"; };
+            reg_aldo3: aldo3 { regulator-name = "aldo3"; };
+            reg_dldo1: dldo1 { regulator-name = "dldo1"; }; /* 网口PHY轨：仅声明，不接 gmac */
+            reg_dldo2: dldo2 { regulator-name = "dldo2"; };
+            reg_dldo3: dldo3 { regulator-name = "dldo3"; };
+            reg_dldo4: dldo4 { regulator-name = "dldo4"; };
+        };
+    };
+};
+/* ============================================================
+ *  ★ APPX 轮 落笔范围：
+ *    功能行只加上面 &p2wi 一段（status + pmic@68 + 只读 regulators）；
+ *    &gmac / &mdio / phy1 / reg_vcc3v3 / reg_vcc5v / nand / UART /
+ *    LED / USB 全部逐字未动，网口供电链与 NAND 完成品不受影响。
+ * ============================================================ */
