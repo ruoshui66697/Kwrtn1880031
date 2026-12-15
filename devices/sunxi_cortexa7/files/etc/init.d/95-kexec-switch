@@ -1,0 +1,111 @@
+#!/bin/sh /etc/rc.common
+# APPX 热切测试固件 —— kexec 切换到 U 盘自带的新内核 + 新 dtb
+#
+# 目的：绕开 U-Boot 第三参数（钉死 NAND 旧 dtb），开机后由 Linux
+#       用户态 kexec 从 U 盘 FAT 分区读新 uImage + 新 dtb 热切换。
+#       全程不写 NAND、不碰 U-Boot / ENV、不拆机。
+#
+# 红线：网口供电链不动；本脚本不碰 eth0 / /etc/config/network。
+#
+# 失败可恢复：
+#   - 新内核起不来 -> 断电重启，U 盘照旧走 U-Boot 原链起旧固件；
+#   - 想停用热切   -> SSH 删 /etc/kexec-switch.enable，再重启即可。
+#
+# 防循环：kexec 后的第二内核 cmdline 带 kexec_test=1 标记，
+#         检测到该标记就不再发起第二次 kexec。
+
+START=95
+STOP=10
+USE_PROCD=0
+
+KEXEC_BIN="/usr/sbin/kexec"
+ENABLE_FILE="/etc/kexec-switch.enable"
+MARKER="kexec_test=1"
+
+# 新 dtb 说好放两份（diy.sh 编译期同时写入）：
+#   1) rootfs 的 /etc/kexec/sun6i-a31s-sina31s.dtb —— 本地路径，优先用，
+#      不依赖 FAT 挂载，最稳。
+#   2) U 盘 FAT 第一分区的 sun6i-a31s-sina31s.dtb —— 回退，与 uImage
+#      / payload.bin 同目录，挂载 /boot 后读。
+# 内核 uImage 只在 FAT 上，所以 FAT 仍需挂载；dtb 优先取 rootfs 那份。
+BOOT_MNT="/boot"
+KIMG="$BOOT_MNT/uImage"
+DTB_LOCAL="/etc/kexec/sun6i-a31s-sina31s.dtb"
+DTB_FAT="$BOOT_MNT/sun6i-a31s-sina31s.dtb"
+
+start() {
+    # 1) 开关：文件不存在则不启用（实测起不来时删它即可停用）
+    [ -f "$ENABLE_FILE" ] || {
+        logger -t kexec-switch "disabled: $ENABLE_FILE not found"
+        return 0
+    }
+
+    # 2) 防循环：已经是 kexec 起来的第二内核就不再切
+    grep -q "$MARKER" /proc/cmdline 2>/dev/null && {
+        logger -t kexec-switch "already in kexec kernel (marker found), skip"
+        return 0
+    }
+
+    # 3) kexec 命令是否存在
+    if [ ! -x "$KEXEC_BIN" ]; then
+        logger -t kexec-switch "kexec binary missing, skip"
+        return 0
+    fi
+
+    # 4) 挂载 U 盘 FAT 第一分区（幂等）
+    #    不用 mountpoint（精简固件可能没有），直接看挂载点里有没有
+    #    uImage；有就认为已挂载，没有就挂一次。
+    MOUNTED_BY_US=0
+    if [ ! -s "$KIMG" ]; then
+        mkdir -p "$BOOT_MNT"
+        mount -t vfat -o ro,noatime /dev/sda1 "$BOOT_MNT" 2>/dev/null || {
+            logger -t kexec-switch "mount /dev/sda1 failed, skip"
+            return 0
+        }
+        MOUNTED_BY_US=1
+    fi
+
+    # 5) 选 dtb：优先 rootfs 那份（不依赖 FAT 挂载），没有再回退 FAT 那份
+    DTB="$DTB_LOCAL"
+    if [ ! -s "$DTB" ]; then
+        DTB="$DTB_FAT"
+        logger -t kexec-switch "rootfs dtb absent, fallback to FAT dtb"
+    fi
+
+    # 6) 新内核 / 新 dtb 必须都在；缺一就放弃，绝不半途切
+    if [ ! -s "$KIMG" ] || [ ! -s "$DTB" ]; then
+        logger -t kexec-switch "uImage or new dtb missing, skip (kernel=$(cat /proc/cmdline))"
+        [ -n "$MOUNTED_BY_US" ] && umount "$BOOT_MNT" 2>/dev/null
+        return 0
+    fi
+
+    # 7) 保留当前 cmdline（含 root=/dev/sda2、console、vmalloc 等），
+    #    追加 kexec_test=1 供第二内核识别，防止无限热切。
+    BASE_CMDLINE="$(cat /proc/cmdline)"
+    NEW_CMDLINE="$BASE_CMDLINE $MARKER"
+
+    # 8) 加载并切换。uImage 是 U-Boot 格式，kexec 在 ARM 上支持
+    #    uImage；--dtb 走独立文件，正是绕开 NAND 第三参数的关键。
+    logger -t kexec-switch "loading kernel=$KIMG dtb=$DTB"
+    "$KEXEC_BIN" -l "$KIMG" --dtb="$DTB" --command-line="$NEW_CMDLINE" || {
+        logger -t kexec-switch "kexec -l failed, skip (no reboot, system stays up)"
+        [ -n "$MOUNTED_BY_US" ] && umount "$BOOT_MNT" 2>/dev/null
+        return 0
+    }
+
+    # 9) 打点：切换瞬间的时间戳落盘（第二内核起来后能读到这里）
+    echo "kexec -e issued at $(date -u +%FT%TZ), cmdline=$NEW_CMDLINE" \
+        > /tmp/kexec-switch.log 2>/dev/null
+
+    logger -t kexec-switch "kexec -e: switching now"
+    "$KEXEC_BIN" -e
+
+    # 正常不会走到这里（已被新内核接管）
+    logger -t kexec-switch "kexec -e returned unexpectedly"
+}
+
+boot() {
+    # OpenWrt 开机完成后触发； Sleep 几秒让 netifd / 文件系统稳定
+    sleep 8
+    start
+}
