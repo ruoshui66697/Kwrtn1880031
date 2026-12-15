@@ -30,6 +30,7 @@ MARKER="kexec_test=1"
 # 内核 uImage 只在 FAT 上，所以 FAT 仍需挂载；dtb 优先取 rootfs 那份。
 BOOT_MNT="/boot"
 KIMG="$BOOT_MNT/uImage"
+KZIMG="/tmp/zImage-kexec"
 DTB_LOCAL="/etc/kexec/sun6i-a31s-sina31s.dtb"
 DTB_FAT="$BOOT_MNT/sun6i-a31s-sina31s.dtb"
 
@@ -84,16 +85,40 @@ start() {
     BASE_CMDLINE="$(cat /proc/cmdline)"
     NEW_CMDLINE="$BASE_CMDLINE $MARKER"
 
-    # 8) 加载并切换。uImage 是 U-Boot 格式，kexec 在 ARM 上支持
-    #    uImage；--dtb 走独立文件，正是绕开 NAND 第三参数的关键。
-    logger -t kexec-switch "loading kernel=$KIMG dtb=$DTB"
-    "$KEXEC_BIN" -l "$KIMG" --dtb="$DTB" --command-line="$NEW_CMDLINE" || {
+    # 8) 关键：kexec 的 ARM 后端只认裸 zImage（检查 zImage magic
+    #    0x016f2818 @偏移36），不认 U-Boot uImage（magic 0x27051956）。
+    #    FAT 上那份是 uImage，前面带 64 字节头，直接喂 kexec 会从错误
+    #    入口执行、热切失败。这里按头 4 字节判断：是 uImage 就剥掉 64
+    #    字节头生成裸 zImage；本来就是 zImage 则原样用。
+    ZIMG_SRC="$KIMG"
+    UH_MAGIC="$(dd if="$KIMG" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    if [ "$UH_MAGIC" = "27051956" ]; then
+        # U-Boot legacy uImage header 固定 64 字节；skip=1 (bs=64) 剥头
+        if ! dd if="$KIMG" of="$KZIMG" bs=64 skip=1 2>/dev/null; then
+            logger -t kexec-switch "strip uImage header failed, skip"
+            [ -n "$MOUNTED_BY_US" ] && umount "$BOOT_MNT" 2>/dev/null
+            return 0
+        fi
+        ZIMG_SRC="$KZIMG"
+        logger -t kexec-switch "uImage detected, stripped 64B header -> $ZIMG_SRC"
+    else
+        logger -t kexec-switch "no uImage magic ($UH_MAGIC), treat as raw zImage"
+    fi
+    [ -s "$ZIMG_SRC" ] || {
+        logger -t kexec-switch "kernel image empty after prepare, skip"
+        [ -n "$MOUNTED_BY_US" ] && umount "$BOOT_MNT" 2>/dev/null
+        return 0
+    }
+
+    # 9) 加载并切换。--dtb 走独立文件，正是绕开 NAND 第三参数的关键。
+    logger -t kexec-switch "loading kernel=$ZIMG_SRC dtb=$DTB"
+    "$KEXEC_BIN" -l "$ZIMG_SRC" --dtb="$DTB" --command-line="$NEW_CMDLINE" || {
         logger -t kexec-switch "kexec -l failed, skip (no reboot, system stays up)"
         [ -n "$MOUNTED_BY_US" ] && umount "$BOOT_MNT" 2>/dev/null
         return 0
     }
 
-    # 9) 打点：切换瞬间的时间戳落盘（第二内核起来后能读到这里）
+    # 10) 打点：切换瞬间的时间戳落盘（第二内核起来后能读到这里）
     echo "kexec -e issued at $(date -u +%FT%TZ), cmdline=$NEW_CMDLINE" \
         > /tmp/kexec-switch.log 2>/dev/null
 
