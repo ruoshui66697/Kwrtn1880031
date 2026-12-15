@@ -1,0 +1,111 @@
+#!/bin/sh
+# APPX 热切测试固件 —— 只读诊断采集
+#
+# 用途：把温度 / 频率 / THS 校准 / PMIC 电压 / regulator / 启动打点
+#       一次性 dump 到 /tmp/kexec-diag.txt，供 SSH 取回分析。
+#       全程只读 sysfs / debugfs，不写 NAND、不改任何配置。
+#
+# 用法：kexec-diag            # 输出到 /tmp/kexec-diag.txt 并打印
+#       kexec-diag /path/x    # 指定输出文件
+
+OUT="${1:-/tmp/kexec-diag.txt}"
+TMP="$(mktemp /tmp/kexec-diag.XXXXXX)"
+
+{
+echo "==================== kexec diag ===================="
+date -u '+UTC %F %T'
+echo "uptime: $(cat /proc/uptime 2>/dev/null)"
+echo "kernel: $(uname -a)"
+
+echo
+echo "---- [1] cmdline (kexec_test=1 means 2nd kernel) ----"
+cat /proc/cmdline 2>/dev/null
+echo "kexec_loaded: $(cat /sys/kernel/kexec_loaded 2>/dev/null)"
+[ -f /tmp/kexec-switch.log ] && { echo "switch log:"; cat /tmp/kexec-switch.log; }
+
+echo
+echo "---- [2] thermal zone (temp / type) ----"
+for z in /sys/class/thermal/thermal_zone*; do
+    [ -d "$z" ] || continue
+    printf '%s type=%s temp=%s mode=%s\n' "$z" \
+        "$(cat "$z/type" 2>/dev/null)" \
+        "$(cat "$z/temp" 2>/dev/null)" \
+        "$(cat "$z/mode" 2>/dev/null)"
+done
+
+echo
+echo "---- [3] THS calibration (sun4i_ts / sid efuse) ----"
+# 温度校准来自 SID efuse；把可能的暴露点都列出来，读到什么算什么
+for f in \
+    /sys/class/thermal/thermal_zone0/calibration \
+    /sys/kernel/debug/thermal/thermal_zone0/calibration \
+    /sys/firmware/devicetree/base/sid \
+    /sys/bus/nvmem/devices; do
+    if [ -e "$f" ]; then
+        echo "[present] $f"
+        [ -d "$f" ] && ls -l "$f" 2>/dev/null
+    else
+        echo "[absent ] $f"
+    fi
+done
+echo "dmesg ths/sid/temp lines:"
+dmesg 2>/dev/null | grep -iE 'ths|sun4i_ts|sid|efuse|thermal|calibrat|temperature' | tail -30
+
+echo
+echo "---- [4] cpufreq (cur / governor / opp) ----"
+P=/sys/devices/system/cpu/cpu0/cpufreq
+for k in scaling_cur_freq scaling_max_freq scaling_min_freq scaling_governor cpuinfo_cur_freq; do
+    v="$(cat "$P/$k" 2>/dev/null)"
+    echo "$k = ${v:-N/A}"
+done
+echo "available frequencies: $(cat "$P/scaling_available_frequencies" 2>/dev/null)"
+echo "OPP table (freq -> microvolt):"
+for d in /sys/devices/system/cpu/cpu0/opp/*; do
+    [ -d "$d" ] || continue
+    printf '  %s uV=%s\n' "$(basename "$d")" \
+        "$(cat "$d/opp-microvolt" 2>/dev/null)"
+done
+echo "loadavg: $(cat /proc/loadavg 2>/dev/null)"
+
+echo
+echo "---- [5] regulator summary (AXP221 rails, read-only) ----"
+if [ -r /sys/kernel/debug/regulator/regulator_summary ]; then
+    cat /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
+else
+    echo "regulator_summary not available (debugfs not mounted?)"
+    echo "trying /sys/class/regulator fallback:"
+    for r in /sys/class/regulator/regulator.*; do
+        [ -d "$r" ] || continue
+        printf '  %s name=%s microvolts=%s\n' "$(basename "$r")" \
+            "$(cat "$r/name" 2>/dev/null)" \
+            "$(cat "$r/microvolts" 2>/dev/null)"
+    done
+fi
+
+echo
+echo "---- [6] i2c / PMIC presence ----"
+echo "i2c devices:"
+ls -l /sys/bus/i2c/devices/ 2>/dev/null || echo "  (none)"
+echo "i2c char devs:"
+ls -l /dev/i2c-* 2>/dev/null || echo "  (none)"
+echo "p2wi / axp dmesg lines:"
+dmesg 2>/dev/null | grep -iE 'p2wi|axp20|axp221|pmic|regulator.*dcdc|regulator.*aldo' | tail -40
+
+echo
+echo "---- [7] net interface (must stay up) ----"
+ip -br addr 2>/dev/null || ifconfig -a 2>/dev/null
+echo "eth0 operstate: $(cat /sys/class/net/eth0/operstate 2>/dev/null)"
+echo "eth0 carrier:   $(cat /sys/class/net/eth0/carrier 2>/dev/null)"
+
+echo
+echo "---- [8] kexec tool / switch state ----"
+command -v kexec 2>/dev/null || echo "kexec binary: MISSING"
+echo "enable file: $([ -f /etc/kexec-switch.enable ] && echo present || echo absent)"
+
+echo "==================== end ===================="
+} > "$TMP" 2>&1
+
+mv -f "$TMP" "$OUT"
+cat "$OUT"
+echo
+echo "[diag written to $OUT]"
