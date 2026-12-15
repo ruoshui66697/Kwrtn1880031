@@ -465,3 +465,99 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     SD/USB 隔离），install-to-nand 配套改成显式挂卷 + 清卷；
 #     DTS/dtb 仍不动，U-Boot / ENV / bootargs 一字不改
 # ---------------------------------------------------------------
+
+# ================================================================
+# ★ APPX 分支（2026-12-15）：kexec 热切测试固件
+#   一次编译同时验证三件事：
+#     1) kexec 命令编进 rootfs，能否在 A31s (ARM32) 上热切成功
+#     2) 新 dtb（含 P2WI / AXP221s 只读节点）经 kexec 生效
+#     3) 热切后 dump 温度 / 频率 / PMIC 电压 / 启动打点
+#
+#   红线：不写 NAND、不碰 U-Boot / ENV / bootargs、不动网口供电
+#        （&gmac phy-supply 仍是 reg_vcc3v3，绝不指回 AXP dldo1）。
+#   失败可恢复：新内核起不来就断电，U 盘照旧从 U-Boot 原链启动；
+#        SSH 进去删掉 /etc/kexec-switch.enable 即可停用热切。
+# ================================================================
+
+# --- APPX 1) 用户态 kexec 命令 ----------------------------------
+# kexec-tools 只是 meta 包；真正的 /usr/sbin/kexec 来自子包 kexec，
+# 它依赖 @KERNEL_KEXEC —— 内核 CONFIG_KEXEC 必须开，否则包不可见。
+# 两个符号都写，确保菜单可见且命令落地。
+for sym in CONFIG_PACKAGE_kexec=y CONFIG_PACKAGE_kexec-tools=y; do
+  key=${sym%%=*}
+  grep -q "^$key=y" .config || echo "$sym" >> .config
+done
+
+# --- APPX 2) 内核侧：kexec 系统调用 + AXP221/P2WI 只读驱动 -------
+# P2WI 与 U-Boot 744 同一条总线（地址 0x68），U-Boot 已实测能读到
+# AXP221 ID；历史失败的 TWI1 / pmic@34 这条本轮不碰。
+# 即使 PMIC probe 失败也只是没有电压可读，网口与启动链不受影响。
+KCFG=target/linux/sunxi/config-6.12
+for sym in CONFIG_KEXEC \
+           CONFIG_I2C_SUNXI_P2WI \
+           CONFIG_MFD_AXP20X \
+           CONFIG_MFD_AXP20X_I2C \
+           CONFIG_REGULATOR_AXP20X; do
+  grep -q "^$sym=y" "$KCFG" || echo "$sym=y" >> "$KCFG"
+done
+touch "$KCFG"
+
+echo "=== APPX: kexec + axp kernel config ==="
+grep -E '^CONFIG_(KEXEC|I2C_SUNXI_P2WI|MFD_AXP20X|MFD_AXP20X_I2C|REGULATOR_AXP20X)=' "$KCFG"
+
+# --- APPX 3) 新 dtb 拷两份：FAT 第一分区 + rootfs -------------------
+# 第一份：sdcard.img 的 boot(FAT) 分区，跟 uImage / payload.bin 同目录，
+#         文件名 sun6i-a31s-sina31s.dtb。
+# 第二份：rootfs 的 /etc/kexec/ 目录，文件名同样 sun6i-a31s-sina31s.dtb。
+#         dtb 是编译期产物（FIT 流程 $(KDIR)/image-<dts>.dtb），diy.sh
+#         执行时还不存在，必须在 Makefile 的 Image/Prepare hook
+#         （image_prepare 阶段、rootfs 打包之前）里拷进 $(TARGET_DIR)。
+# U-Boot 仍从 NAND 取 dtb（第三参数不动）；kexec 脚本开机优先读 rootfs
+# 这份，读不到再回退挂载 FAT 那份。两份缺一不可，这是说好的冗余。
+python3 - <<'PY'
+p = "target/linux/sunxi/image/Makefile"
+s = open(p).read()
+
+# --- 3a) FAT 分区那份：紧跟 uImage 的 mcopy ---
+a = "\tmcopy -i $@.boot $(IMAGE_KERNEL) ::uImage\n"
+dtb_fat = ("\tdtbfile=$$(find $(KDIR) -name 'sun6i-a31s-sina31s.dtb' "
+           "-o -name 'image-sun6i-a31s-sina31s.dtb' | head -n1); "
+           "[ -n \"$$dtbfile\" ] && "
+           "mcopy -i $@.boot \"$$dtbfile\" ::sun6i-a31s-sina31s.dtb || "
+           "echo '!!! new dtb not found for FAT' >&2\n")
+if "::sun6i-a31s-sina31s.dtb" not in s and a in s:
+    s = s.replace(a, a + dtb_fat, 1)
+
+# --- 3b) rootfs 那份：Image/Prepare hook（rootfs 打包前拷进 TARGET_DIR） ---
+if "define Image/Prepare" not in s:
+    prep = (
+        "define Image/Prepare\n"
+        "\tmkdir -p $(TARGET_DIR)/etc/kexec\n"
+        "\tdtbfile=$$(find $(KDIR) -name 'sun6i-a31s-sina31s.dtb' "
+        "-o -name 'image-sun6i-a31s-sina31s.dtb' | head -n1); "
+        "[ -n \"$$dtbfile\" ] && cp \"$$dtbfile\" "
+        "$(TARGET_DIR)/etc/kexec/sun6i-a31s-sina31s.dtb || "
+        "echo '!!! new dtb not found for rootfs' >&2\n"
+        "endef\n\n"
+    )
+    marker = "$(eval $(call BuildImage))"
+    if marker in s:
+        s = s.replace(marker, prep + marker, 1)
+    else:
+        s = s.rstrip() + "\n\n" + prep
+
+open(p, "w").write(s)
+print("APPX: dtb -> FAT + rootfs: OK")
+PY
+
+# --- APPX 4) 新脚本早验 + 执行位 + 热切开关 -----------------------
+# 开关文件存在才执行 kexec；实测起不来时 SSH 删掉即可停用，
+# 不必重刷、不必拆机。
+for f in files/etc/init.d/95-kexec-switch files/sbin/kexec-diag; do
+  [ -f "$f" ] || { echo "!!! $f missing, abort" >&2; exit 1; }
+  chmod 755 "$f"
+done
+: > files/etc/kexec-switch.enable
+
+echo "=== APPX scripts ==="
+ls -l files/etc/init.d/95-kexec-switch files/sbin/kexec-diag files/etc/kexec-switch.enable
