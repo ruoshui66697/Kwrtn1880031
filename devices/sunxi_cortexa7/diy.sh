@@ -550,14 +550,22 @@ open(p, "w").write(s)
 print("APPX: dtb -> FAT + rootfs: OK")
 PY
 
-# --- APPX 4) 新脚本早验 + 执行位 + 热切开关 -----------------------
-# 开关文件存在才执行 kexec；实测起不来时 SSH 删掉即可停用，
-# 不必重刷、不必拆机。
+# --- APPX 4) 新脚本早验 + 执行位 + 热切开关（手动模式）-------------
+# ★ APPX-2：开机绝不自动热切。开关文件仍生成，但只是"手动 start 的许可"，
+#   不再有任何开机自动触发链（95-kexec-switch 的 boot() 只打一行日志）。
+#   流程：正常进 U 盘固件 -> 确认网口 -> SSH 手动跑
+#         /etc/init.d/95-kexec-switch start
+#   才会切到新 dtb。想彻底停用就 SSH 删掉 /etc/kexec-switch.enable，
+#   不必重刷、不必拆机。
 for f in files/etc/init.d/95-kexec-switch files/sbin/kexec-diag; do
   [ -f "$f" ] || { echo "!!! $f missing, abort" >&2; exit 1; }
   chmod 755 "$f"
 done
 : > files/etc/kexec-switch.enable
 
-echo "=== APPX scripts ==="
+# 保险：清掉 rootfs overlay 里可能残留的 rc.d 自启/停止链接，
+# 双保险确保开机不会被 rc.common 调起热切。
+rm -f files/etc/rc.d/S95kexec-switch files/etc/rc.d/K10kexec-switch
+
+echo "=== APPX scripts (manual mode) ==="
 ls -l files/etc/init.d/95-kexec-switch files/sbin/kexec-diag files/etc/kexec-switch.enable
