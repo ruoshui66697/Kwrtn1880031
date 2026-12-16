@@ -1344,41 +1344,50 @@
  * ============================================================ */
 
 /* ============================================================
- *  ★ APPX 轮（2026-12-15）—— P2WI / AXP221s 只读 PMIC 节点
+ *  ★ APPX 轮 2（2026-12-16）—— AXP221 只读 PMIC 节点【补全参数版】
  *
- *  【本轮唯一功能改动】在 &p2wi 下加 AXP221 节点，让内核能
- *  通过 sysfs 读出各路真实电压（dcdc2/dcdc3/dcdc5/dldo1 等），
- *  用来回答「开机定档温度是不是 CPU 电压档位造成的」。
+ *  【本轮唯一功能改动】把上一轮的"空壳 regulator"（只有轨名）按
+ *  U-Boot 744 的覆盖值补全：min/max 范围 + always-on + U-Boot 轨名。
+ *  目的：让内核接管时读到的参数与 U-Boot handed-over 的继承态一致，
+ *  既能从 sysfs/debugfs 读出各路电压，又不主动改电压。
  *
  *  ★★ 网口供电红线（一个字都不动）★★
- *    - &gmac 的 phy-supply 仍是 &reg_vcc3v3，【不】改成 dldo1；
+ *    - &gmac 的 phy-supply 仍是 &reg_vcc3v3（固定 3.3V）；
+ *    - 【不】照抄 U-Boot 的 phy-supply = <&reg_dldo1>；
+ *    - dldo1 轨本轮补了 3300mV 范围，但【只声明、不接 gmac】；
  *    - &pio 不写 vcc-pa-supply；
- *    - reg_vcc3v3 / reg_vcc5v 两条假轨原样保留；
- *    - 历史失败路径（★改动13 的 TWI1 / pmic@34 / dldo1 真轨）
- *      本轮【不恢复】—— 那次 I2C bus locked + gmac deferred
- *      probe 就是改供电链引起的。
- *    ★ 唯一例外（本轮 APPX-2 补）：本段新加的 &p2wi 里 dldo1 一路
- *      加 always-on + 3300mV 固定口径，只为让内核接管 PMIC 后
- *      regulator 框架别把物理上供着网口 PHY 的那路电关掉。
- *      既不改 &gmac phy-supply、也不指回 AXP dldo1，属"保电不接管"。
+ *    - reg_vcc3v3 / reg_vcc5v 两条假轨原样保留。
  *
- *  【为什么走 P2WI 而不是历史上的 TWI1】
- *    U-Boot 744 的 axp_init() 就是走 P2WI / pmic@68 / axp221
- *    读 ID 成功；主线 6.12 的 sun6i-a31.dtsi 里 &p2wi 节点自带
- *    #address-cells / #size-cells 与 s_p2wi_pins(PL0/PL1)，
- *    本文件只把它 status 改 okay 并挂 pmic@68，不碰引脚定义。
- *    历史上失败的是 TWI1/PH16-17/pmic@34 那条，两条总线不共用。
+ *  【min/max 来源，逐字照抄 U-Boot 744】
+ *    arch/arm/dts/sun6i-a31s-sina31s-core.dtsi：
+ *      dcdc1  = 3000000~3000000 / always-on / "vcc-3v0"
+ *      dcdc2  = 700000~1320000  / "vdd-gpu"
+ *      dcdc3  = 700000~1320000  / always-on / "vdd-cpu"
+ *      dcdc4  = 700000~1320000  / always-on / "vdd-sys-dll"
+ *      dcdc5  = 1500000~1500000 / always-on / "vcc-dram"
+ *      dc5ldo = 700000~1320000  / "vdd-cpus"
+ *      aldo3  = 2700000~3300000 / always-on / "avcc"
+ *    arch/arm/dts/sun6i-a31s-sina31s.dts（第 176-179 行）：
+ *      dldo1  = 3300000~3300000 / "vcc-gmac-phy"（本文件不接 gmac）
+ *    arch/arm/dts/axp22x.dtsi：
+ *      aldo1/aldo2/dldo2/dldo3/dldo4/eldo1/eldo2/eldo3 只有轨名，
+ *      U-Boot 侧本来就没有范围 —— 本文件照抄这个"没有"，不自行补数。
  *
- *  【只读保证】除 dldo1 外，各路 regulator 只声明 regulator-name，
- *    不加 always-on、不加 min/max 约束、不设任何 consumer 引用，
- *    不 include axp22x.dtsi 全套轨（那样会带 interrupt/gpio/adc
- *    等一堆 MFD 子设备）。本节点目的仅是让 axp20x 驱动 probe
- *    后用 debugfs / sysfs 暴露寄存器与轨电压，供诊断脚本采集。
- *    dldo1 是唯一例外：见上方红线说明，仅保电、不做 consumer。
+ *  【为什么照抄范围约等于继承态】
+ *    axp20x 驱动 probe 时读当前寄存器电压，若落在 [min,max] 内不写；
+ *    越界才 clamp。照抄 U-Boot 范围 → 当前值必在范围内 → 不动硬件。
+ *    内核只是"接管并读数"，不改变电压。
  *
- *  【失败隔离】若 P2WI 在内核侧 probe 失败，最坏结果是
- *    「读不到电压」，不影响 eth0 / WiFi / NAND / 启动链；
- *    且本固件走 kexec 热切，断电重启即回原链，零 NAND 写入。
+ *  【不写任何 consumer 引用】
+ *    全文不写 cpu-supply / vmmc-supply / vref-supply 等消费者：
+ *    - CPU 电压不交给 cpufreq 动态调，保持在 U-Boot 设定的档；
+ *    - 避免任何一路被内核重新 set_voltage；
+ *    目的只是"能读"，不是"管电"。
+ *
+ *  【风险与回退】
+ *    本固件走 kexec 热切，启动失败则断电重启回原链（NAND 只读）。
+ *    若编译报 "undefined label r_intc"，删掉下面 interrupt-parent /
+ *    interrupts 两行即可，不影响读电压。
  * ============================================================ */
 &p2wi {
     status = "okay";
@@ -1386,42 +1395,78 @@
     axp221: pmic@68 {
         compatible = "x-powers,axp221";
         reg = <0x68>;
+        interrupt-parent = <&r_intc>;
+        interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
 
         regulators {
-            compatible = "x-powers,axp221-regulators";
+            x-powers,dcdc-freq = <3000>;
 
-            /* 除 dldo1 外仅给轨名，不加电压约束 / always-on / consumer */
-            reg_dcdc1: dcdc1 { regulator-name = "dcdc1"; };
-            reg_dcdc2: dcdc2 { regulator-name = "dcdc2"; }; /* VDD_GPU */
-            reg_dcdc3: dcdc3 { regulator-name = "dcdc3"; }; /* VDD_CPU */
-            reg_dcdc4: dcdc4 { regulator-name = "dcdc4"; };
-            reg_dcdc5: dcdc5 { regulator-name = "dcdc5"; }; /* DDR 1.5V */
-            reg_dc5ldo: dc5ldo { regulator-name = "dc5ldo"; };
-            reg_aldo1: aldo1 { regulator-name = "aldo1"; }; /* WiFi 轨 */
-            reg_aldo2: aldo2 { regulator-name = "aldo2"; };
-            reg_aldo3: aldo3 { regulator-name = "aldo3"; };
-            /* 网口 PHY 轨：唯一例外，保电用，不接 gmac。
-               物理上由 U-Boot axp_set_dldo(1, 3300) 配好；内核接管 PMIC
-               后必须显式 always-on，否则 regulator_init_complete() 会把
-               无 consumer 的轨关掉 -> PHY 掉电 -> eth0 起不来。
-               固定 3300mV 口径取自 fex / U-Boot 744 台账。 */
-            reg_dldo1: dldo1 {
-                regulator-name = "dldo1";
-                regulator-min-microvolt = <3300000>;
+            /* ---- 有完整 U-Boot 覆盖值的 8 路：照抄范围 ---- */
+            reg_dcdc1: dcdc1 {
+                regulator-name = "vcc-3v0";
+                regulator-min-microvolt = <3000000>;
+                regulator-max-microvolt = <3000000>;
+                regulator-always-on;
+            };
+            reg_dcdc2: dcdc2 {
+                regulator-name = "vdd-gpu";
+                regulator-min-microvolt = <700000>;
+                regulator-max-microvolt = <1320000>;
+            };
+            reg_dcdc3: dcdc3 {
+                regulator-name = "vdd-cpu";
+                regulator-min-microvolt = <700000>;
+                regulator-max-microvolt = <1320000>;
+                regulator-always-on;
+            };
+            reg_dcdc4: dcdc4 {
+                regulator-name = "vdd-sys-dll";
+                regulator-min-microvolt = <700000>;
+                regulator-max-microvolt = <1320000>;
+                regulator-always-on;
+            };
+            reg_dcdc5: dcdc5 {
+                regulator-name = "vcc-dram";
+                regulator-min-microvolt = <1500000>;
+                regulator-max-microvolt = <1500000>;
+                regulator-always-on;
+            };
+            reg_dc5ldo: dc5ldo {
+                regulator-name = "vdd-cpus";
+                regulator-min-microvolt = <700000>;
+                regulator-max-microvolt = <1320000>;
+            };
+            reg_aldo3: aldo3 {
+                regulator-name = "avcc";
+                regulator-min-microvolt = <2700000>;
                 regulator-max-microvolt = <3300000>;
                 regulator-always-on;
-                regulator-boot-on;
             };
+            /* 网口 PHY 轨：U-Boot 侧 3300mV；本文件只声明，不接 gmac */
+            reg_dldo1: dldo1 {
+                regulator-name = "vcc-gmac-phy";
+                regulator-min-microvolt = <3300000>;
+                regulator-max-microvolt = <3300000>;
+            };
+
+            /* ---- U-Boot 侧只有轨名的 8 路：照抄"没有范围" ---- */
+            reg_aldo1: aldo1 { regulator-name = "aldo1"; };
+            reg_aldo2: aldo2 { regulator-name = "aldo2"; };
             reg_dldo2: dldo2 { regulator-name = "dldo2"; };
             reg_dldo3: dldo3 { regulator-name = "dldo3"; };
             reg_dldo4: dldo4 { regulator-name = "dldo4"; };
+            reg_eldo1: eldo1 { regulator-name = "eldo1"; };
+            reg_eldo2: eldo2 { regulator-name = "eldo2"; };
+            reg_eldo3: eldo3 { regulator-name = "eldo3"; };
         };
     };
 };
+
 /* ============================================================
- *  ★ APPX 轮 落笔范围：
- *    功能行只加上面 &p2wi 一段（status + pmic@68 + 只读 regulators，
- *    dldo1 一路为保电例外）；
+ *  ★ APPX 轮 2 落笔范围：
+ *    功能行 = 只替换上面 &p2wi 一段（补全参数）；
  *    &gmac / &mdio / phy1 / reg_vcc3v3 / reg_vcc5v / nand / UART /
- *    LED / USB 全部逐字未动，网口供电链与 NAND 完成品不受影响。
+ *    LED / USB / chosen / memory 全部逐字未动；
+ *    diy.sh / workflow / .config / kexec 脚本一个字不改。
+ *    网口供电链与 NAND 完成品不受影响。
  * ============================================================ */
