@@ -184,14 +184,20 @@ grep -q 'ubidetach' files/lib/preinit/75_ubi_overlay || {
   echo "!!! files/etc/uci-defaults/97-storage-display missing, abort" >&2
   exit 1
 }
+# 早验：刷表脚本没随仓库一起放进来就立刻失败，别等两小时编完才发现
+[ -f files/sbin/flash-dtb-to-nand ] || {
+  echo "!!! files/sbin/flash-dtb-to-nand missing, abort" >&2
+  exit 1
+}
 for f in files/sbin/install-to-nand \
+         files/sbin/flash-dtb-to-nand \
          files/lib/preinit/75_ubi_overlay \
          files/etc/uci-defaults/97-storage-display; do
   if [ -f "$f" ]; then chmod 755 "$f"; fi
 done
 
 echo "=== persistent overlay preinit ==="
-ls -l files/lib/preinit/75_ubi_overlay files/etc/uci-defaults/97-storage-display
+ls -l files/lib/preinit/75_ubi_overlay files/etc/uci-defaults/97-storage-display files/sbin/flash-dtb-to-nand
 [ -e files/etc/init.d/ubi-overlay ] && echo "!!! old init.d still present" || echo "old init.d: removed"
 [ -e files/etc/uci-defaults/98-ubi-overlay ] && echo "!!! 98 still present" || echo "98-ubi-overlay: removed"
 
