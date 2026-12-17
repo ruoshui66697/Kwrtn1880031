@@ -1401,63 +1401,15 @@
         regulators {
             x-powers,dcdc-freq = <3000>;
 
-            /* ---- 有完整 U-Boot 覆盖值的 8 路：照抄范围 ---- */
-            reg_dcdc1: dcdc1 {
-                regulator-name = "vcc-3v0";
-                regulator-min-microvolt = <3000000>;
-                regulator-max-microvolt = <3000000>;
-                regulator-always-on;
-            };
-            reg_dcdc2: dcdc2 {
-                regulator-name = "vdd-gpu";
-                regulator-min-microvolt = <700000>;
-                regulator-max-microvolt = <1320000>;
-            };
+            /* 唯一保留的一路：CPU 核压 dcdc3 / vdd-cpu。
+             * 中断已保留在 pmic@68 上（GIC_SPI 32 LEVEL_LOW）。
+             * 其余 15 路 regulator 全部删除——这是热切成功版 DTB 的结构。 */
             reg_dcdc3: dcdc3 {
                 regulator-name = "vdd-cpu";
                 regulator-min-microvolt = <700000>;
                 regulator-max-microvolt = <1320000>;
                 regulator-always-on;
             };
-            reg_dcdc4: dcdc4 {
-                regulator-name = "vdd-sys-dll";
-                regulator-min-microvolt = <700000>;
-                regulator-max-microvolt = <1320000>;
-                regulator-always-on;
-            };
-            reg_dcdc5: dcdc5 {
-                regulator-name = "vcc-dram";
-                regulator-min-microvolt = <1500000>;
-                regulator-max-microvolt = <1500000>;
-                regulator-always-on;
-            };
-            reg_dc5ldo: dc5ldo {
-                regulator-name = "vdd-cpus";
-                regulator-min-microvolt = <700000>;
-                regulator-max-microvolt = <1320000>;
-            };
-            reg_aldo3: aldo3 {
-                regulator-name = "avcc";
-                regulator-min-microvolt = <2700000>;
-                regulator-max-microvolt = <3300000>;
-                regulator-always-on;
-            };
-            /* 网口 PHY 轨：U-Boot 侧 3300mV；本文件只声明，不接 gmac */
-            reg_dldo1: dldo1 {
-                regulator-name = "vcc-gmac-phy";
-                regulator-min-microvolt = <3300000>;
-                regulator-max-microvolt = <3300000>;
-            };
-
-            /* ---- U-Boot 侧只有轨名的 8 路：照抄"没有范围" ---- */
-            reg_aldo1: aldo1 { regulator-name = "aldo1"; };
-            reg_aldo2: aldo2 { regulator-name = "aldo2"; };
-            reg_dldo2: dldo2 { regulator-name = "dldo2"; };
-            reg_dldo3: dldo3 { regulator-name = "dldo3"; };
-            reg_dldo4: dldo4 { regulator-name = "dldo4"; };
-            reg_eldo1: eldo1 { regulator-name = "eldo1"; };
-            reg_eldo2: eldo2 { regulator-name = "eldo2"; };
-            reg_eldo3: eldo3 { regulator-name = "eldo3"; };
         };
     };
 };
@@ -1470,3 +1422,20 @@
  *    diy.sh / workflow / .config / kexec 脚本一个字不改。
  *    网口供电链与 NAND 完成品不受影响。
  * ============================================================ */
+
+
+/* ============================================================
+ *  ★ 热切成功版（orig3v / cpusupply）补声明：
+ *    给 4 个 CPU 节点接上 dcdc3(vdd-cpu)，让 cpufreq/OPP 框架
+ *    按上游 sun6i-a31.dtsi 里的 operating-points 真正调电压：
+ *      1008MHz -> 1200000uV
+ *       864MHz -> 1200000uV
+ *       720MHz -> 1100000uV
+ *       480MHz -> 1000000uV
+ *    电压表本身在上游 dtsi，不要在本文件重写。
+ *    本段 + 上面 regulators 只留 dcdc3 = 成功 DTB(24606B) 的源码对应。
+ * ============================================================ */
+&cpu0 { cpu-supply = <&reg_dcdc3>; };
+&cpu1 { cpu-supply = <&reg_dcdc3>; };
+&cpu2 { cpu-supply = <&reg_dcdc3>; };
+&cpu3 { cpu-supply = <&reg_dcdc3>; };
