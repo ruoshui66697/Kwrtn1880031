@@ -1,0 +1,121 @@
+#!/bin/sh
+# flash-dtb-to-nand
+# 只把 U 盘启动分区(FAT，一般是 /mnt/sda1)里的 sun6i-a31s-sina31s.dtb
+# 写进 NAND 的 dtb 分区；kernel / data / ENV / 启动程序一律不碰。
+#
+# 视角：U-Boot 用物理 0x20000000 起、读长 0x100000(1 MiB) 读 fdt，
+#       USB 优先和 NAND 回退两条链都读它。固件侧同一块就是 mtdparts 里
+#       的 "dtb" 分区，分区内偏移从 0 起。本脚本绝不叠物理偏移，
+#       绝不写 /dev/mtdblock* 块设备。
+#
+# 口径红线：只走标准 MTD 字符设备 + mtd-utils，让 sunxi_nand 驱动算
+#          40bit ECC@1024 与加扰，和 U-Boot 的 nand read 解码一致。
+#          禁止 raw / --noecc / 绕 OOB / 直接 dd 块设备；raw 写进去
+#          U-Boot 解不开，冷启拿不到 fdt。
+#
+# 用法：从 U 盘 Live 启动里手动跑  flash-dtb-to-nand
+#       可用 BOOT=/其它挂载点 覆盖启动分区位置。
+set -u
+
+BOOT="${BOOT:-/mnt/sda1}"
+DTB_NAME=sun6i-a31s-sina31s.dtb
+SRC="$BOOT/$DTB_NAME"
+PART=dtb
+RD_LEN=$((0x100000))        # U-Boot 两条启动命令的读长
+PART_SIZE=$((0x200000))     # dtb 分区 2 MiB
+RB=
+RB_CMP=
+
+log() { echo "[flash-dtb] $*"; }
+die() { echo "[flash-dtb] ABORT: $*" >&2; exit 1; }
+trap 'rm -f "$RB" "$RB_CMP"' EXIT INT TERM
+
+# --- 0. 环境、工具、来源 ---
+# 与 install-to-nand 同一条防呆：必须跑在 U 盘/SD Live 启动里
+grep -q 'root=/dev/' /proc/cmdline || \
+	die "必须从 U 盘/SD Live 启动里跑（NAND 冷启把 data 卷当根）"
+
+for t in flash_erase nandwrite nanddump hexdump cmp dd awk grep wc; do
+	command -v "$t" >/dev/null 2>&1 || die "缺工具: $t"
+done
+
+[ "$(grep -c '^mtd[0-9]' /proc/mtd)" -eq 3 ] || \
+	die "/proc/mtd 不是 3 条（核 bootargs 里的 mtdparts=）"
+for p in dtb kernel data; do
+	awk -v n="$p" '{gsub(/"/,"",$4); if ($4==n) found=1} END{exit !found}' /proc/mtd || \
+		die "分区 $p 缺失"
+done
+[ -s "$SRC" ] || die "启动分区里没有 $SRC（名字别带 bak）"
+[ -w "$BOOT" ] || die "$BOOT 不可写，没法备份旧表"
+
+MAGIC=$(hexdump -n 4 -v -e '4/1 "%02x"' "$SRC" 2>/dev/null)
+[ "$MAGIC" = "d00dfeed" ] || die "DTB 头不是 d00dfeed（拿到 '$MAGIC'）"
+SIZE=$(wc -c < "$SRC")
+[ "$SIZE" -gt 0 ] && [ "$SIZE" -le "$RD_LEN" ] || \
+	die "DTB 长度 $SIZE 超出 U-Boot 读长 $RD_LEN"
+
+# --- 1. 按名字找分区，以板上 /proc/mtd 实回顺序为准，不写死 mtd0 ---
+mtdnum() {
+	awk -v n="$PART" '{gsub(/"/,"",$4); if ($4==n) {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd
+}
+N=$(mtdnum)
+[ -n "$N" ] || die "/proc/mtd 里找不到 $PART"
+MTD=/dev/mtd$N
+[ -c "$MTD" ] || die "$MTD 不是字符设备"
+LINE=$(grep "^mtd$N:" /proc/mtd)
+log "板上实回: $LINE"
+PSIZE=$((0x$(echo "$LINE" | awk '{print $2}')))
+ERASE=$((0x$(echo "$LINE" | awk '{print $3}')))
+[ "$PSIZE" -eq "$PART_SIZE" ] || \
+	die "分区大小 $PSIZE 不等于 $PART_SIZE，越界红线，拒绝执行"
+[ "$ERASE" -gt 0 ] || die "读不到擦除块大小"
+
+RD_PAGE=$(cat /sys/class/mtd/mtd$N/writesize 2>/dev/null)
+[ -n "$RD_PAGE" ] || RD_PAGE=2048
+
+# 别和 UBI 并发：Live 启动里 75_ubi_overlay 已把 UBI0 detach
+[ -e /sys/class/ubi/ubi0 ] && die "UBI0 仍 attach，先 ubidetach -d 0 再刷"
+
+# --- 2. 先备份旧表（回滚用，掉电不丢） ---
+# 按新读长 1 MiB 备份，覆盖旧读长 0x6000；尾部擦除态 0xFF 无害。
+BAK="$BOOT/dtb-nand-backup.bin"
+log "备份旧表 -> $BAK ($RD_LEN 字节)"
+nanddump -s 0 -l "$RD_LEN" -f "$BAK" "$MTD" >/dev/null 2>&1 || \
+	die "备份旧表失败，未做任何擦写"
+sync
+
+# --- 3. 整块擦（块对齐） ---
+# flash_erase 的 0 0 = 从块 0 擦到分区末尾，天然块对齐；
+# dtb 分区正好一块（或整块整数倍），不会擦到 mtd1/mtd2，
+# 也碰不到 NAND 前 12 MiB 的 U-Boot/ENV 区。禁整片擦 / scrub。
+log "擦 $MTD（擦除块 $ERASE 字节）"
+flash_erase -q "$MTD" 0 0 || die "flash_erase 失败"
+
+# --- 4. 标准 MTD 写，分区内偏移 0 ---
+# -p 只补到页大小，不 pad 到块/分区；写长度按 DTB 真实长度走，
+# 尾部保持擦除态 0xFF，libfdt 按头部声明长度解析，不参与。
+log "写 $SIZE 字节（标准 MTD 路径，驱动算 ECC + 加扰）"
+nandwrite -p -s 0 "$MTD" "$SRC" || die "nandwrite 失败"
+sync
+
+# --- 5. 回读比对，只比真实长度，不做全片 cmp ---
+RB=/tmp/flash-dtb-readback.$$
+RB_CMP=$RB.cmp
+RD_SIZE=$(( (SIZE + RD_PAGE - 1) / RD_PAGE * RD_PAGE ))
+[ "$RD_SIZE" -le "$RD_LEN" ] || RD_SIZE=$RD_LEN
+nanddump -s 0 -l "$RD_SIZE" -f "$RB" "$MTD" >/dev/null 2>&1 || \
+	die "回读失败（DTB 已写入，先别断电重擦，人工核一下）"
+dd if="$RB" of="$RB_CMP" bs="$SIZE" count=1 2>/dev/null
+# 只比前 SIZE 字节；nanddump 按页取整多读的尾部不计。
+# 单 bit 弱位由 BCH 纠正后读回已一致；真不一致就停，不自动反复重擦。
+cmp -s "$SRC" "$RB_CMP" || \
+	die "回读比对不一致（不重试、不重擦；先查写入是否被看门狗/断电打断）"
+log "回读比对 OK ($SIZE 字节)"
+
+# --- 6. 验收提示 ---
+log "DONE. 旧表备份在 $BAK"
+log "下次启动盯 U-Boot: NAND read: device 0 offset 0x20000000, size 0x100000"
+log "  1048576 bytes read: OK -> ## Flattened Device Tree blob at 4a000000"
+log "  -> Booting using the fdt blob -> 内核 OF: fdt: Machine model: ..."
+log "USB 启动与 NAND 启动两条链共用这一格，写入直接生效；"
+log "不用重编 U-Boot、不用进 FEL、不用 saveenv、不用改 bootargs。"
