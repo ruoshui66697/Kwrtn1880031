@@ -45,8 +45,12 @@
 #    让 LED 服务读到 trigger=none/default=0 把灯灭掉 = 启动结束。
 #    只首次写一次，之后网页里改成什么都保留，不覆盖。
 # B) 无线默认：只声明一条 radio、零 wifi-iface（不预绑 SSID / 密码 /
-#    mode / network，也没有 Kwrt Master AP 灰条）。path 用首次开机时
-#    真实 phy 的 sysfs 路径，不写死 usbN，飘号也不失效。
+#    mode / network，也没有 Kwrt Master AP 灰条）。
+#    2026-12-18 修订：锚点改用网卡自身 macaddr（主）+ phy 名（兜底），
+#    不再写 path —— USB 总线号会在 usb1/usb3 之间飘，落盘的 path 下次
+#    开机即过期；macaddr 才是唯一不飘的量。macaddr + phy 同时让上游
+#    mac80211.uc 的 radio_exists() 必命中，从源头堵住「重启一次多一条
+#    radio + 一条默认 AP（网络名字）」，不用只靠事后收敛。
 #    若用户已有 wifi-iface（保留配置重装），本段一个字都不动。
 #
 # 两段各自独立 MARK，放在 /etc 下随 overlay 持久化；清配置后自动重跑。
@@ -79,20 +83,26 @@ fi
 
 # ---- B) 无线默认：一条 radio、零 iface ---------------------------
 if [ ! -f "$WMARK" ]; then
-    P=""
+    MAC=""
+    PHY=""
     n=0
     while [ "$n" -lt 8 ]; do
-        if [ -e /sys/class/ieee80211/phy0/device ]; then
-            P=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null | \
-                sed 's|^/sys/devices/||')
-            [ -n "$P" ] && break
-        fi
+        # 取当次真实 phy 名与网卡自身 MAC，不写 USB 总线路径
+        for d in /sys/class/ieee80211/phy*; do
+            [ -r "$d/macaddress" ] || continue
+            m=$(cat "$d/macaddress" 2>/dev/null)
+            [ -n "$m" ] || continue
+            MAC=$m
+            PHY=${d##*/}
+            break
+        done
+        [ -n "$MAC" ] && break
         sleep 1
         n=$((n + 1))
     done
 
-    # phy 没等到就不写、不落 MARK，下次启动再试（一次性最多多 8 秒）
-    if [ -n "$P" ]; then
+    # phy / MAC 没读到就不写、不落 MARK，下次启动再试（一次性最多多 8 秒）
+    if [ -n "$MAC" ] && [ -n "$PHY" ]; then
         if [ -f /etc/config/wireless ] && \
            grep -q 'config wifi-iface' /etc/config/wireless; then
             # 用户已有网络配置，绝不覆盖
@@ -101,14 +111,15 @@ if [ ! -f "$WMARK" ]; then
             cat > /etc/config/wireless <<EOF
 # A31s 板级默认：只声明一条 radio，不预置任何 wifi-iface。
 # 不绑定 SSID / 密码 / mode / network；网页扫描加入时才生成 iface。
-# path 取自首次开机的真实 phy，避免写死 usbN 导致飘号后变灰条。
+# 锚点用网卡自身 macaddr（主）+ phy 名（兜底），不写会飘的 USB path。
 config wifi-device 'radio0'
     option type 'mac80211'
     option band '2g'
     option channel '1'
     option htmode 'HT20'
     option country 'CN'
-    option path '$P'
+    option macaddr '$MAC'
+    option phy '$PHY'
 EOF
             : > "$WMARK"
         fi
