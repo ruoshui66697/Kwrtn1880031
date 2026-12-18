@@ -189,15 +189,28 @@ grep -q 'ubidetach' files/lib/preinit/75_ubi_overlay || {
   echo "!!! files/sbin/flash-dtb-to-nand missing, abort" >&2
   exit 1
 }
+# 早验：温度阀门两个文件漏放也要在编译刚开始就炸（循环里 -f 是静默跳过）
+for f in files/sbin/thermal-guard-loop files/etc/init.d/thermal-guard; do
+  [ -f "$f" ] || { echo "!!! $f missing, abort" >&2; exit 1; }
+done
 for f in files/sbin/install-to-nand \
          files/sbin/flash-dtb-to-nand \
+         files/sbin/thermal-guard-loop \
+         files/etc/init.d/thermal-guard \
          files/lib/preinit/75_ubi_overlay \
          files/etc/uci-defaults/97-storage-display; do
   if [ -f "$f" ]; then chmod 755 "$f"; fi
 done
 
+# 温度阀门启用链接：编译期直接铺进 /etc/rc.d，不依赖首次开机 enable，
+# 也不依赖 uci-defaults 时序（数据区每次重启是新的）。与下面清热切链接同款手法。
+mkdir -p files/etc/rc.d
+ln -sf ../init.d/thermal-guard files/etc/rc.d/S90thermal-guard
+
 echo "=== persistent overlay preinit ==="
-ls -l files/lib/preinit/75_ubi_overlay files/etc/uci-defaults/97-storage-display files/sbin/flash-dtb-to-nand
+ls -l files/lib/preinit/75_ubi_overlay files/etc/uci-defaults/97-storage-display \
+      files/sbin/flash-dtb-to-nand files/sbin/thermal-guard-loop \
+      files/etc/init.d/thermal-guard files/etc/rc.d/S90thermal-guard
 [ -e files/etc/init.d/ubi-overlay ] && echo "!!! old init.d still present" || echo "old init.d: removed"
 [ -e files/etc/uci-defaults/98-ubi-overlay ] && echo "!!! 98 still present" || echo "98-ubi-overlay: removed"
 
