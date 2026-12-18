@@ -2,6 +2,20 @@
 # phy 注册时触发。不调用 wifi config，从源头不再追加 radio / 默认 AP。
 # 现有 radio 用网卡自身 MAC 当锚点；USB 重枚举不影响 MAC。
 # 不改用户配置：mode=sta 段内容原样保留，只统一指向保留的 radio。
+#
+# 2026-12-18 修订（APPX / 6.12.122 开机 WiFi 首次起不来）：
+#   1) 锚点收敛到不飘的量：不再落盘 path。USB 总线号会在 usb1/usb3 之间
+#      飘，把"当次真实 path"写进 /etc/config/wireless 后，下次开机就成了
+#      过期锚点。改为 macaddr（网卡自身，主）+ phy（当次真实 phy 名，兜底），
+#      并主动删掉历史配置里残留的 path 选项。
+#   2) 按配置里的目标 MAC 去找 phy，不再拿"第一个 phy"覆盖目标 MAC；
+#      将来插第二块 USB 网卡也不会把主锚点刷脏。
+#   3) phy 就绪后补一次 wifi up radio0，替代手动点「重启」：netifd 开机
+#      第一次起 WiFi 若因锚点未就绪失败，上游 mac80211.sh 的 setup() 会
+#      netifd.set_retry(false) 明确关掉重试，之后锚点刷对了也无人再拉一次。
+#      补拉带条件与防重，只在 radio0 没起来时补，不动用户 sta 段。
+#   原有「收敛多条 radio 只留一条 / 删 ap 模板段 / 堵新增」逻辑逐字保留，
+#   治的还是「重启一次多一条 radio + 一条默认 AP（网络名字）」那个老问题。
 
 [ "$ACTION" = "add" ] || exit 0
 [ -f /etc/board.json ] || exit 0
@@ -10,19 +24,41 @@ UCI=$(command -v uci 2>/dev/null)
 [ -n "$UCI" ] || UCI=/sbin/uci
 [ -x "$UCI" ] || exit 0
 
-MAC=""
-for f in /sys/class/ieee80211/phy*/macaddress; do
-    [ -r "$f" ] || continue
-    m=$(cat "$f" 2>/dev/null)
-    [ -n "$m" ] && { MAC=$m; break; }
+# ---- 1) 找 phy：优先匹配配置里的目标 MAC，找不到才退回第一个 phy ----
+TARGET=""
+for s in $("$UCI" -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+    TARGET=$("$UCI" -q get "wireless.$s.macaddr" 2>/dev/null)
+    [ -n "$TARGET" ] && break
 done
+TARGET=$(echo "$TARGET" | tr 'A-F' 'a-f')
 
-P=""
-for d in /sys/class/ieee80211/phy*/device; do
-    [ -e "$d" ] || continue
-    P=$(readlink -f "$d" 2>/dev/null | sed 's|^/sys/devices/||')
-    [ -n "$P" ] && break
+MAC=""
+PHY=""
+FB_MAC=""
+FB_PHY=""
+for d in /sys/class/ieee80211/phy*; do
+    [ -r "$d/macaddress" ] || continue
+    m=$(cat "$d/macaddress" 2>/dev/null)
+    [ -n "$m" ] || continue
+    if [ -z "$FB_MAC" ]; then
+        FB_MAC=$m
+        FB_PHY=${d##*/}
+    fi
+    if [ -n "$TARGET" ] && [ "$(echo "$m" | tr 'A-F' 'a-f')" = "$TARGET" ]; then
+        MAC=$m
+        PHY=${d##*/}
+        break
+    fi
 done
+[ -n "$MAC" ] || { MAC=$FB_MAC; PHY=$FB_PHY; }
+
+# 锚点收敛：macaddr 为主、phy 兜底；飘的 path 不写、见到就删
+set_anchors() {
+    [ -n "$MAC" ] || return 0
+    "$UCI" -q set "wireless.$1.macaddr=$MAC" 2>/dev/null || :
+    [ -n "$PHY" ] && "$UCI" -q set "wireless.$1.phy=$PHY" 2>/dev/null || :
+    "$UCI" -q delete "wireless.$1.path" 2>/dev/null || :
+}
 
 has_dev=no
 "$UCI" -q show wireless 2>/dev/null | grep -q '=wifi-device' && has_dev=yes
@@ -35,43 +71,67 @@ if [ "$has_dev" = no ]; then
     "$UCI" -q set wireless.radio0.channel=1
     "$UCI" -q set wireless.radio0.htmode=HT20
     "$UCI" -q set wireless.radio0.country=CN
-    [ -n "$MAC" ] && "$UCI" -q set wireless.radio0.macaddr="$MAC"
-    [ -n "$P" ]   && "$UCI" -q set wireless.radio0.path="$P"
-    "$UCI" -q commit wireless
-    exit 0
+    set_anchors radio0
+    keep=radio0
+else
+    # 已有配置：多条 radio 只留一条，MAC + 当次真实 phy 双锚点
+    keep=""
+    for s in $("$UCI" -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
+        if [ -z "$keep" ]; then
+            keep=$s
+        else
+            "$UCI" -q delete "wireless.$s" 2>/dev/null || :
+        fi
+    done
+    [ -n "$keep" ] || exit 0
+
+    set_anchors "$keep"
+
+    # 删掉 mode=ap 的模板段（灰的 Kwrt Master），sta 段一个字不动
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        m=$("$UCI" -q get "wireless.@wifi-iface[$i].mode" 2>/dev/null)
+        if [ "$m" = ap ]; then
+            "$UCI" -q delete "wireless.@wifi-iface[$i]" 2>/dev/null || break
+        else
+            i=$((i + 1))
+        fi
+    done
+
+    # 剩下的 iface 统一指到保留的 radio
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
+        i=$((i + 1))
+    done
 fi
 
-# 已有配置：多条 radio 只留一条，MAC + 当次真实 path 双锚点
-keep=""
-for s in $("$UCI" -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
-    if [ -z "$keep" ]; then
-        keep=$s
-    else
-        "$UCI" -q delete "wireless.$s" 2>/dev/null || :
-    fi
-done
-[ -n "$keep" ] || exit 0
-
-[ -n "$MAC" ] && "$UCI" -q set "wireless.$keep.macaddr=$MAC"
-[ -n "$P" ]   && "$UCI" -q set "wireless.$keep.path=$P"
-
-# 删掉 mode=ap 的模板段（灰的 Kwrt Master），sta 段一个字不动
-i=0
-while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
-    m=$("$UCI" -q get "wireless.@wifi-iface[$i].mode" 2>/dev/null)
-    if [ "$m" = ap ]; then
-        "$UCI" -q delete "wireless.@wifi-iface[$i]" 2>/dev/null || break
-    else
-        i=$((i + 1))
-    fi
-done
-
-# 剩下的 iface 统一指到保留的 radio
-i=0
-while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
-    "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
-    i=$((i + 1))
-done
-
 "$UCI" -q commit wireless 2>/dev/null || :
+
+# ---- 2) 补拉：把「手动点重启」自动化 ---------------------------------
+# 后台等 netifd 就绪（hotplug 可能早于 netifd），只在 radio0 没 up 或
+# 标记了 retry_setup_failed 时补一次 wifi up radio0。
+# 条件判断本身即防重；KEY 再挡一次 uevent 重复触发。
+UPMARK=/tmp/.a31s-wifi-up-done
+KEY="$PHY:$MAC"
+if [ -n "$PHY" ] && [ "$(cat "$UPMARK" 2>/dev/null)" != "$KEY" ]; then
+    (
+        trap '' HUP
+        n=0
+        while [ "$n" -lt 20 ]; do
+            /sbin/wifi status 2>/dev/null | grep -q '"radio0"' && break
+            sleep 1
+            n=$((n + 1))
+        done
+        S=$(/sbin/wifi status 2>/dev/null)
+        echo "$S" | grep -q '"radio0"' || exit 0
+        if echo "$S" | grep -qE '"retry_setup_failed"[[:space:]]*:[[:space:]]*true' || \
+           ! echo "$S" | grep -qE '"up"[[:space:]]*:[[:space:]]*true'; then
+            /sbin/wifi up radio0 >/dev/null 2>&1
+            echo "$KEY" > "$UPMARK"
+            logger -t 10-wifi-detect "phy $PHY ready, re-upped radio0" 2>/dev/null || :
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 exit 0
