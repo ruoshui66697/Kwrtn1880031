@@ -2,7 +2,13 @@
 # 开机早期收敛 /etc/config/wireless 里遗留的历史段。
 # 只读配置文本，不读 USB、不读 MAC、不调用 wifi config。
 # mode=sta 段内容原样保留，只统一指向保留的 radio。
-# phy 注册时的 10-wifi-detect 负责补 macaddr/path 锚点与堵住新增。
+# phy 注册时的 10-wifi-detect 负责补 macaddr/phy 锚点与堵住新增。
+#
+# 2026-12-18 修订：保留的 radio 里若已有 macaddr 或 phy，就删掉会飘的
+# path（USB 总线号在 usb1/usb3 间变化，落盘即过期）；两者都没有时不动，
+# 留给 10-wifi-detect 补齐，避免 wifi config 的 radio_exists() 三项全空
+# 反而又生成一条 radio + 一条默认 AP（「重启多一个节点」的老问题）。
+# 原有「多条 radio 只留一条 / 删 ap 段 / 统一 iface.device」逐字保留。
 
 boot_wireless_converge() {
     local UCI keep s m i
@@ -46,6 +52,12 @@ boot_wireless_converge() {
         "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
         i=$((i + 1))
     done
+
+    # 锚点收敛：已有不飘的锚点时，删掉会飘的 path
+    if "$UCI" -q get "wireless.$keep.macaddr" >/dev/null 2>&1 || \
+       "$UCI" -q get "wireless.$keep.phy" >/dev/null 2>&1; then
+        "$UCI" -q delete "wireless.$keep.path" 2>/dev/null || :
+    fi
 
     "$UCI" -q commit wireless 2>/dev/null || :
     return 0
