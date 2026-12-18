@@ -104,7 +104,7 @@ ubi_persist_overlay() {
 		grep -q " /$dir overlay " /proc/mounts && continue
 
 		mkdir -p "/overlay/upper/$dir" "/overlay/work/$dir"
-		mount -t overlay "overlayfs:/overlay/$dir" \
+		mount -t overlay "ovl:$dir" \
 			-o "noatime,lowerdir=/$dir,upperdir=/overlay/upper/$dir,workdir=/overlay/work/$dir" \
 			"/$dir" || :
 	done
