@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# thermal-guard —— 异常长时积热阀门的开机服务（APPX / sunxi_cortexa7）
+#
+# 形态：procd 服务，拉起 /sbin/thermal-guard-loop 一个常驻进程（5s 循环，
+# 一个 shell + sleep，RSS 极小，不扫日志、不调外部工具、不写 NAND）。
+# 不用 cron：cron 最快 1 分钟、且跨进程存状态反而更重。
+#
+# START=90 晚于 S15cpufreq：等 uci-defaults 首次脚本、procd 起服务、
+# S15 铺完策略之后才轮到它，不挤开机关键路径。
+# 循环体开头另有 uptime>=90s + 节点就绪的引导段，服务被拉起不等于立刻干活。
+#
+# 红线：不写 sysfs、不碰 /etc/config/cpufreq 以外的配置、不改驱动、
+# 不改设备树、不动 U-Boot、不补 cooling_device 映射。
+# 启用链接由编译期 diy.sh 生成：files/etc/rc.d/S90thermal-guard
+
+START=90
+STOP=10
+USE_PROCD=1
+NAME=thermal-guard
+PROG=/sbin/thermal-guard-loop
+
+start_service() {
+  [ -x "$PROG" ] || {
+    logger -t thermal-guard "ERROR: $PROG missing or not executable"; return 1
+  }
+  procd_open_instance
+  procd_set_param command "$PROG"
+  procd_set_param respawn
+  procd_close_instance
+  logger -t thermal-guard "service started (grace is handled inside $PROG)"
+}
+
+stop_service() {
+  logger -t thermal-guard "service stopped"
+}
