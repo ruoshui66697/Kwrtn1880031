@@ -1,0 +1,173 @@
+#!/bin/sh
+# thermal-guard-loop —— 异常长时积热的独立用户态阀门（APPX / sunxi_cortexa7）
+#
+# 为什么有它：热区那两档挂在一个零点随盖态浮动的传感器上，
+#   70 度 passive 没绑 cooling_device（空转），100 度 critical 是有序关机、
+#   输入还可能被虚高读数提前推到。实测：拆盖 5 分钟满载、加盖测到 90.4
+#   是人为刹车，密闭长时满载没人测过。本阀门专门兜"异常 + 无人值守"。
+#
+# 它兜的是【读数异常爬升】，不是芯片真实温度。硬件过温关断仍是最后一道，
+# 有人值守时的红外枪/接触式测温仍不可替代。
+#
+# 形态：procd 服务（S90）里跑 5s 循环，常驻轻量；不用 cron、不是内核补丁、
+#   不改驱动、不改设备树、不动 U-Boot、不做偏置、不补 cooling-device 映射。
+#
+# 唯一一份配置：三件套全部写进 /etc/config/cpufreq，由 cpufreq 服务
+#   （START=15 / USE_PROCD=1 / procd_add_reload_trigger "$NAME"）重写 sysfs。
+#   本脚本【不直接写 scaling_* 节点】，只核，不符则显式 reload 兜底。
+#
+# 单位：thermal_zone0/temp 是毫摄氏度。90 度 = 90000，95 度 = 95000，
+#   85 度 = 85000，100 度 = 100000。别拿摄氏度直接比。
+
+CFG=/etc/config/cpufreq
+ZONE=/sys/class/thermal/thermal_zone0/temp
+POL=/sys/devices/system/cpu/cpufreq/policy0
+SVC=/etc/init.d/cpufreq
+
+HI=90000          # 进入异常态
+LO=85000          # 解除（滞回，避免反复开关）
+ESC=95000         # 升级判定
+CRIT=100000       # 任意一次命中直接兜底，不等窗口
+HOT_NEED=3        # 3 x 5s
+COOL_NEED=3       # 3 x 5s
+ESC_NEED=12       # 12 x 5s = 60s
+WARMUP=3
+TICK=5
+HEARTBEAT=12      # 每 12 个周期（60s）一条心跳
+
+log() { logger -t thermal-guard "$*"; }
+
+read_temp() {
+  # 节点异常时返回空，调用方一律跳过本周期，绝不猜数
+  [ -r "$ZONE" ] || return 1
+  v=$(cat "$ZONE" 2>/dev/null) || return 1
+  case "$v" in ''|*[!0-9]*) return 1 ;; esac
+  echo "$v"
+}
+
+sysfs_ok() {
+  # 按当前模板核四值；不对就走服务 reload，不抢写 sysfs
+  [ "$1" = MITIGATED ] && mn=864000 || mn=480000
+  [ "$(cat "$POL/scaling_governor" 2>/dev/null)" = ondemand ] || return 1
+  [ "$(cat "$POL/scaling_min_freq" 2>/dev/null)" = "$mn" ] || return 1
+  [ "$(cat "$POL/scaling_max_freq" 2>/dev/null)" = 864000 ] || return 1
+  return 0
+}
+
+apply_template() {
+  # 三件套全量重写：不管进入前是性能模式 1008/1008、按需 480~1008 还是别的，
+  # 异常态/解除态各是一份确定模板。不记快照、不还原高危态、幂等。
+  # 键路径从 uci show 现有 governor0 反推，避免猜 section 名（匿名段也能用）。
+  key=$(uci show cpufreq 2>/dev/null | sed -n 's/\.governor0=.*//p' | head -n1)
+  [ -n "$key" ] || { log "ERROR: cannot locate cpufreq config section"; return 1; }
+  if [ "$1" = MITIGATED ]; then mn=864000; else mn=480000; fi
+  uci set "$key.governor0=ondemand" || return 1
+  uci set "$key.minfreq0=$mn"       || return 1
+  uci set "$key.maxfreq0=864000"    || return 1
+  uci commit cpufreq                 || return 1
+  # procd_add_reload_trigger 会在 commit 后自动 reload；显式再走一次服务，
+  # 保证立刻生效（仍是走服务写 sysfs，不是本脚本直接写）。
+  "$SVC" reload >/dev/null 2>&1 || "$SVC" restart >/dev/null 2>&1
+  log "template applied: state=$1 governor=ondemand min=$mn max=864000"
+}
+
+shutdown_now() {
+  why=$1
+  load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)
+  log "CRITICAL ACTION ($why): temp=$t governor=$(cat "$POL/scaling_governor" 2>/dev/null) min=$(cat "$POL/scaling_min_freq" 2>/dev/null) max=$(cat "$POL/scaling_max_freq" 2>/dev/null) load=$load -> poweroff (no reboot)"
+  # 有序关机，不 reboot：重启不散热，盒子还是热的、基线还在，容易变重启循环
+  poweroff 2>/dev/null || /sbin/poweroff 2>/dev/null
+  exit 0
+}
+
+# ---------------------------------------------------------------
+# 引导段：服务开机被拉起，但不动手。等系统稳定 + 节点就绪再进状态机。
+# 用 uptime 绝对判据（幂等，respawn 不会白等一轮），不写在 init 脚本里阻塞 procd。
+# 本板上电那一阵正是读数落档/漂移最不稳的窗口（13/28/62/67 都在那段出现），
+# 这段宽限把不确定态隔离掉，也避开与 uci-defaults、S15cpufreq 抢配置写。
+# ---------------------------------------------------------------
+until [ "$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)" -ge 90 ] \
+   && [ -r "$ZONE" ] \
+   && [ -r "$POL/scaling_governor" ] \
+   && [ -s "$CFG" ]; do
+  sleep "$TICK"
+done
+
+i=0
+while [ "$i" -lt "$WARMUP" ]; do
+  read_temp >/dev/null 2>&1 || sleep "$TICK"
+  i=$((i + 1))
+  sleep "$TICK"
+done
+log "guard armed after boot grace (uptime>=90s), warmup=$WARMUP ticks, zone=$ZONE"
+
+state=NORMAL
+hot=0
+cool=0
+esc=0
+ticks=0
+
+while :; do
+  sleep "$TICK"
+  t=$(read_temp) || continue
+  ticks=$((ticks + 1))
+
+  # 心跳节流：只在状态切换/升级动作/每分钟一条，别 5s 刷爆环形缓冲
+  [ $((ticks % HEARTBEAT)) -eq 0 ] && log "heartbeat state=$state temp=$t"
+
+  if [ "$state" = NORMAL ]; then
+    if [ "$t" -ge "$HI" ]; then
+      hot=$((hot + 1))
+    else
+      hot=0
+    fi
+    if [ "$hot" -ge "$HOT_NEED" ]; then
+      log "MITIGATE: temp=$t >=90000 for $((HOT_NEED * TICK))s, load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+      if apply_template MITIGATED; then
+        state=MITIGATED
+      else
+        log "ERROR: apply MITIGATED template failed, stay NORMAL"
+      fi
+      hot=0; cool=0; esc=0
+    fi
+    continue
+  fi
+
+  # ---- MITIGATED ----
+  # 每周期核一眼 sysfs；被插件/网页配置冲回 1008 就按配置重设（走服务）
+  if ! sysfs_ok MITIGATED; then
+    "$SVC" reload >/dev/null 2>&1 || "$SVC" restart >/dev/null 2>&1
+    log "sysfs drift detected in MITIGATED, reloaded cpufreq service"
+  fi
+
+  # 任意一次 >=100000 直接兜底，不等 60s（内核 critical 大概率已先动手，
+  # 这条主要为日志不丢）
+  if [ "$t" -ge "$CRIT" ]; then
+    shutdown_now "temp>=100000"
+  fi
+
+  if [ "$t" -ge "$ESC" ]; then
+    esc=$((esc + 1))
+  else
+    esc=0
+  fi
+  if [ "$esc" -ge "$ESC_NEED" ]; then
+    shutdown_now "temp>=95000 for 60s under MITIGATED"
+  fi
+
+  # 滞回解除：<=85 连续 3 个周期。只放开下限，不回 1008 性能模式
+  if [ "$t" -le "$LO" ]; then
+    cool=$((cool + 1))
+  else
+    cool=0
+  fi
+  if [ "$cool" -ge "$COOL_NEED" ]; then
+    log "RECOVER: temp=$t <=85000 for $((COOL_NEED * TICK))s, back to daily template"
+    if apply_template NORMAL; then
+      state=NORMAL
+    else
+      log "ERROR: apply NORMAL template failed, stay MITIGATED"
+    fi
+    hot=0; cool=0; esc=0
+  fi
+done
