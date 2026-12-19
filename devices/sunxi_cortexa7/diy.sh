@@ -526,6 +526,28 @@ touch "$KCFG"
 echo "=== APPX: kexec + axp kernel config ==="
 grep -E '^CONFIG_(KEXEC|I2C_SUNXI_P2WI|MFD_AXP20X|MFD_AXP20X_I2C|REGULATOR_AXP20X)=' "$KCFG"
 
+# --- APPX 2b) USB0 / OTG 口（靠近网口，FEL 口）在 Linux 侧做主机 -------
+# 上游 sunxi/config-6.12 只编了 EHCI/OHCI，没有 MUSB；1c19000 (musb, phy0)
+# 虽在 dtsi 里但 status="disabled"，内核也无驱动，故该口在固件里完全没
+# 初始化。这里补齐 MUSB_HOST + SUNXI glue 的最小依赖集，与 DTS 里
+# &usb_otg { dr_mode = "host"; status = "okay"; } 配套。
+# 依赖核对：ARCH_SUNXI / EXTCON / GENERIC_PHY / PHY_SUN4I_USB /
+# SUNXI_SRAM 在 sunxi/config-6.12 里均已 =y，仅缺 MUSB 与 NOP_USB_XCEIV。
+# USB_MUSB_HOST 必须显式开：sunxi.c 的 dr_mode switch 只在
+# CONFIG_USB_MUSB_HOST 或 CONFIG_USB_MUSB_DUAL_ROLE 下才接受 USB_DR_MODE_HOST。
+# 不动 FEL（BootROM 阶段）、不动 U-Boot、不动 bootargs、不动 USB1/2 两条链。
+KCFG=target/linux/sunxi/config-6.12
+for sym in CONFIG_USB_MUSB_HDRC \
+           CONFIG_USB_MUSB_HOST \
+           CONFIG_USB_MUSB_SUNXI \
+           CONFIG_NOP_USB_XCEIV; do
+  grep -q "^$sym=y" "$KCFG" || echo "$sym=y" >> "$KCFG"
+done
+touch "$KCFG"
+
+echo "=== APPX: USB0/musb kernel config ==="
+grep -E '^CONFIG_(USB_MUSB_HDRC|USB_MUSB_HOST|USB_MUSB_SUNXI|NOP_USB_XCEIV)=' "$KCFG"
+
 # --- APPX 3) 新 dtb 拷两份：FAT 第一分区 + rootfs -------------------
 # 第一份：sdcard.img 的 boot(FAT) 分区，跟 uImage / payload.bin 同目录，
 #         文件名 sun6i-a31s-sina31s.dtb。
@@ -541,16 +563,20 @@ s = open(p).read()
 
 # --- 3a) FAT 分区那份：紧跟 uImage 的 mcopy ---
 a = "\tmcopy -i $@.boot $(IMAGE_KERNEL) ::uImage\n"
-dtb_fat = ("\tDTB_SRC=$(KDIR)/image-sun6i-a31s-sina31s.dtb; "
-           "[ -f \"$$DTB_SRC\" ] || "
+# 注意：recipe 里不要用 $$VAR 形式的 shell 变量。Image/Prepare 这类
+# define 体会被 make 展开多于一次，$$ 先变成 $VAR，下一层又把 $V 当
+# make 单字符变量吃掉（只剩 "AR"），曾导致 [ -f "TB_SRC" ] 假失败。
+# 统一改成 $(KDIR)/... 由 make 直接展开成路径字面量，路径里没有 $，
+# 展开几次都不会变形。
+dtb_fat = ("\t[ -f \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" ] || "
            "{ echo '!!! new dtb not found for FAT' >&2; exit 1; }; "
-           "dtc -I dtb -O dts \"$$DTB_SRC\" > /tmp/a31s-dtb-check.dts || "
+           "dtc -I dtb -O dts \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" > /tmp/a31s-dtb-check.dts || "
            "{ echo '!!! dtc decompile failed' >&2; exit 1; }; "
            "grep -q 'nand@1c03000' /tmp/a31s-dtb-check.dts || "
            "{ echo '!!! dtb missing nand@1c03000, not our DTS' >&2; exit 1; }; "
            "grep -A6 'leds {' /tmp/a31s-dtb-check.dts | grep -q '0x07 0x0d' || "
            "{ echo '!!! dtb LED not PH13, not our DTS' >&2; exit 1; }; "
-           "mcopy -i $@.boot \"$$DTB_SRC\" ::sun6i-a31s-sina31s.dtb || "
+           "mcopy -i $@.boot \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" ::sun6i-a31s-sina31s.dtb || "
            "{ echo '!!! mcopy dtb to FAT failed' >&2; exit 1; }\n")
 if "::sun6i-a31s-sina31s.dtb" not in s and a in s:
     s = s.replace(a, a + dtb_fat, 1)
@@ -560,16 +586,15 @@ if "define Image/Prepare" not in s:
     prep = (
         "define Image/Prepare\n"
         "\tmkdir -p $(TARGET_DIR)/etc/kexec\n"
-        "\tDTB_SRC=$(KDIR)/image-sun6i-a31s-sina31s.dtb; "
-        "[ -f \"$$DTB_SRC\" ] || "
+        "\t[ -f \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" ] || "
         "{ echo '!!! new dtb not found for rootfs' >&2; exit 1; }; "
-        "dtc -I dtb -O dts \"$$DTB_SRC\" > /tmp/a31s-dtb-check.dts || "
+        "dtc -I dtb -O dts \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" > /tmp/a31s-dtb-check.dts || "
         "{ echo '!!! dtc decompile failed' >&2; exit 1; }; "
         "grep -q 'nand@1c03000' /tmp/a31s-dtb-check.dts || "
         "{ echo '!!! dtb missing nand@1c03000, not our DTS' >&2; exit 1; }; "
         "grep -A6 'leds {' /tmp/a31s-dtb-check.dts | grep -q '0x07 0x0d' || "
         "{ echo '!!! dtb LED not PH13, not our DTS' >&2; exit 1; }; "
-        "cp \"$$DTB_SRC\" $(TARGET_DIR)/etc/kexec/sun6i-a31s-sina31s.dtb || "
+        "cp \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" $(TARGET_DIR)/etc/kexec/sun6i-a31s-sina31s.dtb || "
         "{ echo '!!! copy dtb to rootfs failed' >&2; exit 1; }\n"
         "endef\n\n"
     )
