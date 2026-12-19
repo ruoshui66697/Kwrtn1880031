@@ -1,0 +1,297 @@
+#!/bin/sh
+# a31s-flash -- rpcd exec plugin for the "NAND 刷写" LuCI page
+#
+# Protocol (rpcd exec plugin):
+#   a31s-flash list                 -> method signature JSON on stdout
+#   a31s-flash call <method>       -> params JSON on stdin, result JSON on stdout
+#
+# Hard rules:
+#   * Only four fixed methods. No user input is ever concatenated into a shell
+#     command; both flash scripts are addressed by absolute literal paths in
+#     the worker.
+#   * stdout MUST be exactly one JSON object, nothing else.
+#   * Long flash work is never done here: we detach a worker with setsid and
+#     return immediately, so the single-threaded rpcd is not blocked.
+
+set -u
+umask 077
+
+STATUS=/tmp/a31s-flash.status
+LOG=/tmp/a31s-flash.log
+LOCK=/tmp/a31s-flash.lock
+NONCEF=/tmp/a31s-flash.nonce
+NONCE_TTL=600
+
+out() { printf '%s\n' "$1"; }
+err_out() { out "{\"ok\":false,\"err\":\"$1\"}"; }
+
+# ---------------------------------------------------------------- nonce ----
+# A nonce file is sourced only here and only ever written by this plugin.
+ensure_nonce() {
+	[ -f "$NONCEF" ] && . "$NONCEF"
+	NOW=$(date +%s 2>/dev/null || echo 0)
+	if [ "${USED:-1}" = "0" ] && [ -n "${NONCE:-}" ] && \
+	   [ $((NOW - ${TS:-0})) -ge 0 ] && [ $((NOW - ${TS:-0})) -lt "$NONCE_TTL" ]; then
+		printf '%s' "$NONCE"
+		return 0
+	fi
+	N=$(hexdump -n 16 -v -e '16/1 "%02x"' /dev/urandom 2>/dev/null)
+	[ -n "$N" ] || N="$(date +%s)$$"
+	printf 'NONCE=%s\nTS=%s\nUSED=0\n' "$N" "$NOW" > "$NONCEF"
+	chmod 600 "$NONCEF"
+	printf '%s' "$N"
+}
+
+consume_nonce() {
+	GIVEN="$1"
+	[ -n "$GIVEN" ] || return 1
+	[ -f "$NONCEF" ] || return 1
+	unset NONCE TS USED
+	. "$NONCEF"
+	[ "${USED:-1}" = "0" ] || return 1
+	[ "$NONCE" = "$GIVEN" ] || return 1
+	NOW=$(date +%s 2>/dev/null || echo 0)
+	[ $((NOW - TS)) -ge 0 ] && [ $((NOW - TS)) -lt "$NONCE_TTL" ] || return 1
+	sed -i 's/^USED=.*/USED=1/' "$NONCEF"
+	return 0
+}
+
+# -------------------------------------------------------------- helpers ----
+ck() {  # ck <key> <ok:0|1> <short detail, ASCII only>
+	printf '{"k":"%s","ok":%s,"d":"%s"}' "$1" "$2" "$3"
+}
+
+have_tools() {
+	for t in flash_erase nandwrite nanddump hexdump cmp sha256sum stat \
+	         flock setsid awk sed grep sync ubiformat ubiattach ubirmvol \
+	         ubimkvol ubidetach dtc; do
+		command -v "$t" >/dev/null 2>&1 || return 1
+	done
+	return 0
+}
+
+mtdnum() {
+	awk -v n="$1" '{gsub(/"/,"",$4); if ($4==n) {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd 2>/dev/null
+}
+
+find_payload() {
+	for d in /mnt/sda1 /mnt/usb /boot /media/* /mnt/* /lib/install-to-nand; do
+		if [ -s "$d/payload.bin" ]; then printf '%s' "$d/payload.bin"; return 0; fi
+	done
+	return 1
+}
+
+# ------------------------------------------------------------- precheck ----
+do_precheck() {
+	LIVE=0
+	grep -q 'root=/dev/' /proc/cmdline 2>/dev/null && LIVE=1
+
+	NMTD=$(grep -c '^mtd[0-9]' /proc/mtd 2>/dev/null || echo 0)
+	PARTS=1
+	for p in dtb kernel data; do [ -n "$(mtdnum "$p")" ] || PARTS=0; done
+
+	DN=$(mtdnum dtb)
+	DTBSIZE=0
+	[ -n "$DN" ] && DTBSIZE=$(cat /sys/class/mtd/mtd$DN/size 2>/dev/null || echo 0)
+	[ "$DTBSIZE" = "2097152" ] && DTBOK=1 || DTBOK=0
+
+	UBI0=1
+	[ -e /sys/class/ubi/ubi0 ] || UBI0=0
+
+	have_tools && TOOLS=1 || TOOLS=0
+
+	IMG=$(find_payload 2>/dev/null)
+	PAY=0; PDETAIL="missing"
+	if [ -n "$IMG" ] && [ -s "$IMG" ]; then
+		PSIZE=$(stat -c %s "$IMG" 2>/dev/null || echo 0)
+		PDETAIL="$PSIZE"
+		[ "$PSIZE" -gt 20971520 ] && PAY=1
+	fi
+
+	SHA=1; SDETAIL="optional skipped"
+	if [ -n "$IMG" ] && [ -f "$(dirname "$IMG")/payload.sha256" ]; then
+		SHA=0; SDETAIL="mismatch"
+		( cd "$(dirname "$IMG")" && sha256sum -c payload.sha256 ) >/dev/null 2>&1 && { SHA=1; SDETAIL="ok"; }
+	fi
+
+	DTBF=/mnt/sda1/sun6i-a31s-sina31s.dtb
+	DTBFILE=0; FDETAIL="missing"
+	if [ -s "$DTBF" ]; then
+		FSIZE=$(stat -c %s "$DTBF" 2>/dev/null || echo 0)
+		FDETAIL="$FSIZE"
+		MAGIC=$(hexdump -n 4 -v -e '4/1 "%02x"' "$DTBF" 2>/dev/null)
+		if [ "$MAGIC" = "d00dfeed" ] && [ "$FSIZE" -le 1048576 ]; then
+			DTBFILE=1; FDETAIL="$FSIZE d00dfeed"
+		fi
+	fi
+
+	[ -w /mnt/sda1 ] && BOOTRW=1 || BOOTRW=0
+
+	FWOK=1; DTOK=1
+	[ "$LIVE" = 1 ] || { FWOK=0; DTOK=0; }
+	[ "$NMTD" = 3 ] || { FWOK=0; DTOK=0; }
+	[ "$PARTS" = 1 ] || { FWOK=0; DTOK=0; }
+	[ "$TOOLS" = 1 ] || { FWOK=0; DTOK=0; }
+	[ "$PAY" = 1 ] || FWOK=0
+	[ "$SHA" = 1 ] || FWOK=0
+	[ "$DTBOK" = 1 ] || DTOK=0
+	[ "$UBI0" = 0 ] || DTOK=0
+	[ "$DTBFILE" = 1 ] || DTOK=0
+	[ "$BOOTRW" = 1 ] || DTOK=0
+
+	CHECKS="$(ck live "$LIVE" "$( [ "$LIVE" = 1 ] && echo 'USB/SD Live boot' || echo 'NAND cold boot' )"),"
+	CHECKS="$CHECKS$(ck mtd3 "$( [ "$NMTD" = 3 ] && echo 1 || echo 0 )" "$NMTD entries"),"
+	CHECKS="$CHECKS$(ck parts "$PARTS" 'dtb kernel data'),"
+	CHECKS="$CHECKS$(ck dtbsize "$DTBOK" "$DTBSIZE"),"
+	CHECKS="$CHECKS$(ck ubi0 "$( [ "$UBI0" = 0 ] && echo 1 || echo 0 )" "$( [ "$UBI0" = 0 ] && echo detached || echo attached )"),"
+	CHECKS="$CHECKS$(ck tools "$TOOLS" 'mtd ubi dtc'),"
+	CHECKS="$CHECKS$(ck payload "$PAY" "$PDETAIL"),"
+	CHECKS="$CHECKS$(ck payload_sha "$SHA" "$SDETAIL"),"
+	CHECKS="$CHECKS$(ck dtbfile "$DTBFILE" "$FDETAIL"),"
+	CHECKS="$CHECKS$(ck bootrw "$BOOTRW" 'fat writable')"
+
+	N="$(ensure_nonce)"
+	out "{\"ok\":true,\"live\":$LIVE,\"fw_ok\":$FWOK,\"dtb_ok\":$DTOK,\"nonce\":\"$N\",\"checks\":[$CHECKS]}"
+}
+
+# ---------------------------------------------------------------- status ----
+stage_of() {
+	ACT="$1"
+	if [ ! -f "$LOG" ]; then printf '0|0|idle'; return; fi
+	awk -v act="$ACT" '
+	BEGIN { n=0; s="idle"; i=0; t=0 }
+	act=="firmware" {
+		t=6
+		if ($0 ~ /install-to-nand: payload /)        { s="payload";      i=1 }
+		if ($0 ~ /install-to-nand: writing /)        { s="write_kernel"; i=2 }
+		if ($0 ~ /blank, ubiformat/)                 { s="ubiformat";    i=3 }
+		if ($0 ~ /force factory reset/)              { s="factory_reset";i=3 }
+		if ($0 ~ /old data volume\(s\) dropped/)     { s="drop_volumes"; i=4 }
+		if ($0 ~ /ubimkvol failed/)                  { s="mkvol";        i=5 }
+		if ($0 ~ /install-to-nand: DONE/)            { s="done";         i=6 }
+	}
+	act=="dtb" {
+		t=6
+		if ($0 ~ /板上实回/)   { s="board_info"; i=1 }
+		if ($0 ~ /备份旧表/)   { s="backup";     i=2 }
+		if ($0 ~ /^\[flash-dtb\] 擦 /) { s="erase"; i=3 }
+		if ($0 ~ /^\[flash-dtb\] 写 /) { s="write"; i=4 }
+		if ($0 ~ /回读比对 OK/) { s="readback";  i=5 }
+		if ($0 ~ /^\[flash-dtb\] DONE/) { s="done"; i=6 }
+	}
+	END { printf "%d|%d|%s", i, t, s }
+	' "$LOG"
+}
+
+json_log() {
+	printf ',"log":"'
+	if [ -f "$LOG" ]; then
+		tail -n 40 "$LOG" 2>/dev/null | \
+			sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | \
+			awk '{ printf "%s\\n", $0 }'
+	fi
+	printf '"'
+}
+
+do_status() {
+	ACTION=""; RUNNING=0; RESULT=""; RC=-1; START=0; END=0; TIMEOUT=0
+	[ -f "$STATUS" ] && . "$STATUS"
+	ST="$(stage_of "${ACTION:-}")"
+	SI=$(echo "$ST" | cut -d'|' -f1)
+	STOT=$(echo "$ST" | cut -d'|' -f2)
+	SK=$(echo "$ST" | cut -d'|' -f3)
+	N="$(ensure_nonce)"
+	printf '{"ok":true,"action":"%s","running":%s,"result":"%s","rc":%s,"start":%s,"end":%s,"timeout":%s,"stage":"%s","stage_index":%s,"stage_total":%s,"nonce":"%s"' \
+		"${ACTION:-}" "${RUNNING:-0}" "${RESULT:-}" "${RC:--1}" "${START:-0}" "${END:-0}" "${TIMEOUT:-0}" \
+		"$SK" "$SI" "$STOT" "$N"
+	json_log
+	out '}'
+}
+
+# ------------------------------------------------------------ start work ----
+do_flash() {
+	ACT="$1"; NONCE="$2"; CONFIRM="$3"
+
+	[ "$CONFIRM" = "FLASH" ] || { err_out 'confirm mismatch'; return; }
+	consume_nonce "$NONCE" || { err_out 'invalid or expired nonce'; return; }
+
+	grep -q 'root=/dev/' /proc/cmdline 2>/dev/null || { err_out 'not USB/SD Live boot'; return; }
+	[ "$(grep -c '^mtd[0-9]' /proc/mtd 2>/dev/null)" = "3" ] || { err_out 'mtd parts mismatch'; return; }
+	for p in dtb kernel data; do
+		[ -n "$(mtdnum "$p")" ] || { err_out 'mtd parts mismatch'; return; }
+	done
+	have_tools || { err_out 'tools missing'; return; }
+
+	if [ "$ACT" = "firmware" ]; then
+		IMG=$(find_payload 2>/dev/null)
+		[ -n "$IMG" ] && [ -s "$IMG" ] || { err_out 'payload.bin missing'; return; }
+		PSIZE=$(stat -c %s "$IMG" 2>/dev/null || echo 0)
+		[ "$PSIZE" -gt 20971520 ] || { err_out 'payload too small'; return; }
+		if [ -f "$(dirname "$IMG")/payload.sha256" ]; then
+			( cd "$(dirname "$IMG")" && sha256sum -c payload.sha256 ) >/dev/null 2>&1 || { err_out 'sha256 mismatch'; return; }
+		fi
+	else
+		[ -e /sys/class/ubi/ubi0 ] && { err_out 'UBI0 still attached'; return; }
+		DN=$(mtdnum dtb)
+		[ "$(cat /sys/class/mtd/mtd$DN/size 2>/dev/null)" = "2097152" ] || { err_out 'dtb part size mismatch'; return; }
+		F=/mnt/sda1/sun6i-a31s-sina31s.dtb
+		[ -s "$F" ] || { err_out 'dtb file missing'; return; }
+		[ "$(hexdump -n 4 -v -e '4/1 "%02x"' "$F" 2>/dev/null)" = "d00dfeed" ] || { err_out 'dtb magic bad'; return; }
+		[ "$(stat -c %s "$F")" -le 1048576 ] || { err_out 'dtb too large'; return; }
+		[ -w /mnt/sda1 ] || { err_out 'boot part not writable'; return; }
+	fi
+
+	# Detect an in-flight worker without taking its lock for long.
+	exec 8>"$LOCK"
+	flock -n 8 || { err_out 'another flash is running'; return; }
+	flock -u 8
+
+	# Seed state before detaching, so the first status poll sees "running".
+	: > "$LOG"
+	printf 'ACTION=%s\nRUNNING=1\nRESULT=\nRC=-1\nSTART=%s\nEND=0\nTIMEOUT=0\n' \
+		"$ACT" "$(date +%s 2>/dev/null || echo 0)" > "$STATUS"
+	chmod 600 "$STATUS" "$LOG"
+
+	setsid /usr/sbin/a31s-flash-worker "$ACT" </dev/null >/dev/null 2>&1 &
+	out "{\"ok\":true,\"accepted\":true,\"action\":\"$ACT\"}"
+}
+
+# ------------------------------------------------------------------ main ----
+METHOD="${1:-}"
+[ "$METHOD" = "list" ] && {
+	out '{"precheck":{},"status":{},"flash_firmware":{"nonce":"string","confirm":"string"},"flash_dtb":{"nonce":"string","confirm":"string"}}'
+	exit 0
+}
+
+if [ "$METHOD" != "call" ]; then
+	err_out 'bad invocation'
+	exit 0
+fi
+
+CALL="${2:-}"
+PARAM="$(cat)"
+NONCE=""; CONFIRM=""
+if [ -r /usr/share/libubox/jshn.sh ]; then
+	. /usr/share/libubox/jshn.sh
+	json_load "$PARAM" 2>/dev/null || :
+	json_get_var NONCE nonce
+	json_get_var CONFIRM confirm
+fi
+
+# Fallback if jshn.sh is absent: strict [A-Za-z0-9_] whitelist only, so no
+# shell metacharacter can ever reach a command line.
+param_get() {
+	printf '%s' "$PARAM" | \
+		sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_]*\)".*/\1/p' | head -n1
+}
+[ -n "$NONCE" ]   || NONCE="$(param_get nonce)"
+[ -n "$CONFIRM" ] || CONFIRM="$(param_get confirm)"
+
+case "$CALL" in
+	precheck)       do_precheck ;;
+	status)         do_status ;;
+	flash_firmware) do_flash firmware "${NONCE:-}" "${CONFIRM:-}" ;;
+	flash_dtb)      do_flash dtb "${NONCE:-}" "${CONFIRM:-}" ;;
+	*)              err_out 'unknown method' ;;
+esac
+exit 0
