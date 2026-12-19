@@ -42,7 +42,7 @@
 # Nothing here ever unmounts / or /overlay, so a mistake cannot brick boot.
 
 ubi_persist_overlay() {
-	local mtd_n dir u num m mp
+	local mtd_n dir u num m mp retry
 
 	# ---------------------------------------------------------------
 	# USB/SD Live: isolate. Do NOT stack anything, do NOT adopt NAND.
@@ -91,7 +91,19 @@ ubi_persist_overlay() {
 	[ -e /dev/ubi0 ]   || /usr/sbin/ubiattach -m "$mtd_n" || return 0
 	[ -e /dev/ubi0_0 ] || /usr/sbin/ubimkvol /dev/ubi0 -N rootfs_data -m || return 0
 
-	mount -t ubifs ubi0:rootfs_data /overlay || return 0
+	# Mount can race with UBIFS journal replay / MLC bit-flip scrubbing:
+	# on first failure give the UBI background thread a window to settle,
+	# retry every 5s up to 6 times (30s). A healthy boot succeeds at once
+	# (zero extra wait); only a boot that would otherwise fall back to the
+	# tmpfs empty layer enters this loop.
+	retry=0
+	while [ "$retry" -lt 6 ]; do
+		[ -e /dev/ubi0_0 ] || return 0
+		mount -t ubifs ubi0:rootfs_data /overlay && break
+		retry=$((retry + 1))
+		[ "$retry" -lt 6 ] || return 0
+		sleep 5
+	done
 	mkdir -p /overlay/upper /overlay/work
 
 	# Directories that actually hold persistent data: uci config, opkg
