@@ -13,7 +13,9 @@
 #   * Long flash work is never done here: we detach a worker with setsid and
 #     return immediately, so the single-threaded rpcd is not blocked.
 
-set -u
+# 不启用 nounset：jshn.sh 由 rpcd 环境提供，无参数调用 (precheck/status)
+# 时其内部变量展开可能引用未定义名，nounset 会让 shell 在输出前静默终止。
+# 本插件不把任何用户输入拼进 shell 命令，去掉 nounset 不扩大攻击面。
 umask 077
 
 STATUS=/tmp/a31s-flash.status
@@ -64,7 +66,7 @@ ck() {  # ck <key> <ok:0|1> <short detail, ASCII only>
 have_tools() {
 	for t in flash_erase nandwrite nanddump hexdump cmp sha256sum stat \
 	         flock setsid awk sed grep sync ubiformat ubiattach ubirmvol \
-	         ubimkvol ubidetach dtc; do
+	         ubimkvol ubidetach; do
 		command -v "$t" >/dev/null 2>&1 || return 1
 	done
 	return 0
@@ -144,7 +146,7 @@ do_precheck() {
 	CHECKS="$CHECKS$(ck parts "$PARTS" 'dtb kernel data'),"
 	CHECKS="$CHECKS$(ck dtbsize "$DTBOK" "$DTBSIZE"),"
 	CHECKS="$CHECKS$(ck ubi0 "$( [ "$UBI0" = 0 ] && echo 1 || echo 0 )" "$( [ "$UBI0" = 0 ] && echo detached || echo attached )"),"
-	CHECKS="$CHECKS$(ck tools "$TOOLS" 'mtd ubi dtc'),"
+	CHECKS="$CHECKS$(ck tools "$TOOLS" 'mtd ubi'),"
 	CHECKS="$CHECKS$(ck payload "$PAY" "$PDETAIL"),"
 	CHECKS="$CHECKS$(ck payload_sha "$SHA" "$SDETAIL"),"
 	CHECKS="$CHECKS$(ck dtbfile "$DTBFILE" "$FDETAIL"),"
@@ -269,13 +271,15 @@ if [ "$METHOD" != "call" ]; then
 fi
 
 CALL="${2:-}"
-PARAM="$(cat)"
+PARAM="$(cat 2>/dev/null || :)"
 NONCE=""; CONFIRM=""
-if [ -r /usr/share/libubox/jshn.sh ]; then
+# precheck / status 无参数：rpcd 可能传空 stdin 或 "{}"，此时完全不加载
+# jshn.sh，避免其 json_get_var 在缺字段时把 shell 带进未定义展开。
+if [ -n "$PARAM" ] && [ "$PARAM" != "{}" ] && [ -r /usr/share/libubox/jshn.sh ]; then
 	. /usr/share/libubox/jshn.sh
 	json_load "$PARAM" 2>/dev/null || :
-	json_get_var NONCE nonce
-	json_get_var CONFIRM confirm
+	json_get_var NONCE nonce 2>/dev/null || :
+	json_get_var CONFIRM confirm 2>/dev/null || :
 fi
 
 # Fallback if jshn.sh is absent: strict [A-Za-z0-9_] whitelist only, so no
