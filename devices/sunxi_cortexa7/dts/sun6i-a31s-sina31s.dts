@@ -1083,7 +1083,26 @@
  * ============================================================ */
 &usbphy {
     status = "okay";
+    usb0_vbus-supply = <&reg_vcc5v>;                /* USB0/OTG(近网口) VBUS：PMU 直供，fixed 常开 */
     usb1_vbus-supply = <&reg_vcc5v>;                /* [A] PMU 直供 */
+};
+
+/* USB0 / OTG（靠近网口、FEL 用的那一个）：Linux 下固定做主机口。
+ * FEL 是 BootROM 阶段，自己初始化 phy0 走 device，与此处 DTS 无关，
+ * 两者时间上不重叠，互不影响；U-Boot 与 bootargs 也不动。
+ * dr_mode 必须显式写 host：上游 sun6i-a31.dtsi 默认 otg，且没有
+ * usb0_id_det-gpio；phy-sun4i-usb.c 在 OTG 且无 id gpio 时会 fallback
+ * 到 peripheral（sun4i_usb_phy0_get_id_det 的 "Fallback to peripheral mode"），
+ * 那样这个口在 Linux 里做不了主机。
+ * A31 的 phy0 只接 MUSB（"The first PHY is always tied to OTG"，
+ * sun6i_a31_cfg 没有 phy0_dual_route），不像 H3 能 reroute 到 EHCI，
+ * 所以只能靠 &usb_otg 启用它。上游 sun6i-a31-mele-a1000g-quad.dts
+ * 与 sun6i-a31s-cs908.dts 同为 dr_mode="host" 且不写 usb0_vbus-supply，
+ * 与 fex [usbc0] usb_drv_vbus_gpio 为空 = PMU 直供的台账一致。
+ */
+&usb_otg {
+    dr_mode = "host";
+    status = "okay";
 };
 
 &ehci0 { status = "okay"; };    /* [A] USB 通道 0 高速 */
