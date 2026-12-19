@@ -539,11 +539,17 @@ s = open(p).read()
 
 # --- 3a) FAT 分区那份：紧跟 uImage 的 mcopy ---
 a = "\tmcopy -i $@.boot $(IMAGE_KERNEL) ::uImage\n"
-dtb_fat = ("\tdtbfile=$$(find $(KDIR) -name 'sun6i-a31s-sina31s.dtb' "
-           "-o -name 'image-sun6i-a31s-sina31s.dtb' | head -n1); "
-           "[ -n \"$$dtbfile\" ] && "
-           "mcopy -i $@.boot \"$$dtbfile\" ::sun6i-a31s-sina31s.dtb || "
-           "echo '!!! new dtb not found for FAT' >&2\n")
+dtb_fat = ("\tDTB_SRC=$(KDIR)/image-sun6i-a31s-sina31s.dtb; "
+           "[ -f \"$$DTB_SRC\" ] || "
+           "{ echo '!!! new dtb not found for FAT' >&2; exit 1; }; "
+           "dtc -I dtb -O dts \"$$DTB_SRC\" > /tmp/a31s-dtb-check.dts || "
+           "{ echo '!!! dtc decompile failed' >&2; exit 1; }; "
+           "grep -q 'nand@1c03000' /tmp/a31s-dtb-check.dts || "
+           "{ echo '!!! dtb missing nand@1c03000, not our DTS' >&2; exit 1; }; "
+           "grep -A6 'leds {' /tmp/a31s-dtb-check.dts | grep -q '0x07 0x0d' || "
+           "{ echo '!!! dtb LED not PH13, not our DTS' >&2; exit 1; }; "
+           "mcopy -i $@.boot \"$$DTB_SRC\" ::sun6i-a31s-sina31s.dtb || "
+           "{ echo '!!! mcopy dtb to FAT failed' >&2; exit 1; }\n")
 if "::sun6i-a31s-sina31s.dtb" not in s and a in s:
     s = s.replace(a, a + dtb_fat, 1)
 
@@ -552,11 +558,17 @@ if "define Image/Prepare" not in s:
     prep = (
         "define Image/Prepare\n"
         "\tmkdir -p $(TARGET_DIR)/etc/kexec\n"
-        "\tdtbfile=$$(find $(KDIR) -name 'sun6i-a31s-sina31s.dtb' "
-        "-o -name 'image-sun6i-a31s-sina31s.dtb' | head -n1); "
-        "[ -n \"$$dtbfile\" ] && cp \"$$dtbfile\" "
-        "$(TARGET_DIR)/etc/kexec/sun6i-a31s-sina31s.dtb || "
-        "echo '!!! new dtb not found for rootfs' >&2\n"
+        "\tDTB_SRC=$(KDIR)/image-sun6i-a31s-sina31s.dtb; "
+        "[ -f \"$$DTB_SRC\" ] || "
+        "{ echo '!!! new dtb not found for rootfs' >&2; exit 1; }; "
+        "dtc -I dtb -O dts \"$$DTB_SRC\" > /tmp/a31s-dtb-check.dts || "
+        "{ echo '!!! dtc decompile failed' >&2; exit 1; }; "
+        "grep -q 'nand@1c03000' /tmp/a31s-dtb-check.dts || "
+        "{ echo '!!! dtb missing nand@1c03000, not our DTS' >&2; exit 1; }; "
+        "grep -A6 'leds {' /tmp/a31s-dtb-check.dts | grep -q '0x07 0x0d' || "
+        "{ echo '!!! dtb LED not PH13, not our DTS' >&2; exit 1; }; "
+        "cp \"$$DTB_SRC\" $(TARGET_DIR)/etc/kexec/sun6i-a31s-sina31s.dtb || "
+        "{ echo '!!! copy dtb to rootfs failed' >&2; exit 1; }\n"
         "endef\n\n"
     )
     marker = "$(eval $(call BuildImage))"
