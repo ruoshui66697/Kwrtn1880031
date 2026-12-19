@@ -238,6 +238,28 @@ jobs:
         rm -rf staging_dir/toolchain-*/initial
         df -hT
 
+    - name: Verify DTB matches our DTS
+      if: ${{ contains(matrix.target, 'sunxi') }}
+      run: |
+        set -e
+        cd openwrt
+        echo "=== 本次 checkout 源树 ==="
+        git -C "$GITHUB_WORKSPACE" rev-parse HEAD || true
+        echo "=== 精确锁定本次编译 FIT 产物（不再全 build_dir find 同名） ==="
+        DTB=$(ls -1 build_dir/target-*/linux-*/image-sun6i-a31s-sina31s.dtb 2>/dev/null | head -n1)
+        [ -n "$DTB" ] && [ -f "$DTB" ] || { echo "::error::找不到本次编译的 image-sun6i-a31s-sina31s.dtb"; exit 1; }
+        stat -c '%n %s bytes' "$DTB"
+        sha256sum "$DTB"
+        echo "=== 反编译内容自检（Extract DTB (Default Branch) 同款判据） ==="
+        dtc -I dtb -O dts "$DTB" > /tmp/a31s-verify.dts
+        grep -q 'nand@1c03000' /tmp/a31s-verify.dts || { echo "::error::dtb 缺 nand@1c03000，不是我们的 DTS"; exit 1; }
+        grep -A6 'leds {' /tmp/a31s-verify.dts | grep -q '0x07 0x0d' || { echo "::error::dtb LED 不是 PH13，疑似原版/旧表"; exit 1; }
+        if grep -q 'gpio-keys' /tmp/a31s-verify.dts; then echo "::error::dtb 含 gpio-keys，疑似旧表"; exit 1; fi
+        echo "=== 固定产物路径，供 Organize files / FAT 使用 ==="
+        mkdir -p "$GITHUB_WORKSPACE/dtb-verified"
+        cp "$DTB" "$GITHUB_WORKSPACE/dtb-verified/sun6i-a31s-sina31s.dtb"
+        sha256sum "$GITHUB_WORKSPACE/dtb-verified/sun6i-a31s-sina31s.dtb"
+
     - name: Organize files
       id: organize
       continue-on-error: true
@@ -246,7 +268,8 @@ jobs:
         cd openwrt/bin/targets/*/*/
         cp $GITHUB_WORKSPACE/openwrt/.config ${{matrix.target}}.config || true
         cp $GITHUB_WORKSPACE/openwrt/build_dir/target-*/linux-*/linux-*/.config ${{matrix.target}}_kernel.config || true
-        f=$(find $GITHUB_WORKSPACE/openwrt/build_dir \( -name 'image-sun6i-a31s-sina31s.dtb' -o -name 'sun6i-a31s-sina31s.dtb' \) -print | head -n1); [ -n "$f" ] && cp "$f" ./kwrt-sunxi-cortexa7-infik_sina31s-sun6i-a31s-sina31s.dtb
+        # DTB 只认上面 Verify 步骤验过、固定路径的那一份；不再全 build_dir find 同名
+        cp $GITHUB_WORKSPACE/dtb-verified/sun6i-a31s-sina31s.dtb ./kwrt-sunxi-cortexa7-infik_sina31s-sun6i-a31s-sina31s.dtb || true
         Emoji=("🎉" "🤞" "✨" "🎁" "🎈" "🎄" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🚀" "🛸" "🗽" "⛅" "🌈" "🔥" "⛄" "🐶" "🏅" "🦄" "🐤")
         echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
 
