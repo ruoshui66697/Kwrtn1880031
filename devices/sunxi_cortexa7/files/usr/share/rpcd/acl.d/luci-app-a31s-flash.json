@@ -1,0 +1,15 @@
+{
+        "luci-app-a31s-flash": {
+                "description": "NAND flash tool: precheck / status / flash_firmware / flash_dtb on the a31s-flash ubus object only",
+                "read": {
+                        "ubus": {
+                                "a31s-flash": [ "precheck", "status" ]
+                        }
+                },
+                "write": {
+                        "ubus": {
+                                "a31s-flash": [ "flash_firmware", "flash_dtb" ]
+                        }
+                }
+        }
+}
