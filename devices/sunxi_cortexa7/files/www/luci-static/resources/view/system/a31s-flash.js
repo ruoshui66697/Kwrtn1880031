@@ -22,7 +22,7 @@ const CHECK_LABEL = {
 	parts:        '分区名齐全：dtb / kernel / data',
 	dtbsize:      'dtb 分区 = 2 MiB',
 	ubi0:         'UBI0 已 detach（刷 DTB 的前置条件）',
-	tools:        'mtd / ubi / dtc 工具齐全',
+	tools:        'mtd / ubi 工具齐全',
 	payload:      'payload.bin 存在且大于 20 MiB',
 	payload_sha:  'payload.sha256 校验（可选）',
 	dtbfile:      'DTB 文件存在、头 d00dfeed、不大于 1 MiB',
