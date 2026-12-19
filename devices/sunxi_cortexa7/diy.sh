@@ -198,7 +198,9 @@ for f in files/sbin/install-to-nand \
          files/sbin/thermal-guard-loop \
          files/etc/init.d/thermal-guard \
          files/lib/preinit/75_ubi_overlay \
-         files/etc/uci-defaults/97-storage-display; do
+         files/etc/uci-defaults/97-storage-display \
+         files/usr/libexec/rpcd/a31s-flash \
+         files/usr/sbin/a31s-flash-worker; do
   if [ -f "$f" ]; then chmod 755 "$f"; fi
 done
 
