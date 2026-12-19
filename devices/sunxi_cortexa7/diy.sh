@@ -586,6 +586,25 @@ if "define Image/Prepare" not in s:
     prep = (
         "define Image/Prepare\n"
         "\tmkdir -p $(TARGET_DIR)/etc/kexec\n"
+        # 关键：sunxi 用 SUNXI_DTS + fit，不走 image.mk 的 Device/Build/dtb，
+        # 所以 $(KDIR)/image-*.dtb 从来没人生成过。这里照 Extract DTB
+        # (Default Branch) 的逻辑，用本次编译自己的内核树 cpp + dtc，从
+        # 我们改过的 DTS 现场出一张，后面 FAT / rootfs / Verify / Organize
+        # 全用这一张；不 find、不 head -n1、不碰上游原版 dtb。
+        # 只用 make 的普通变量（展开成路径字面量），不用 $$、不用位置参数，
+        # 避免 define 体多层展开把 $ 吃掉。
+        "\t$(TARGET_CROSS)cpp -nostdinc -x assembler-with-cpp "
+        "-I$(DTS_DIR) -I$(DTS_DIR)/allwinner -I$(DTS_DIR)/include -I$(LINUX_DIR)/include/ "
+        "-I$(LINUX_DIR)/scripts/dtc/include-prefixes -undef -D__DTS__ "
+        "-o $(KDIR)/image-sun6i-a31s-sina31s.dtb.tmp "
+        "$(TOPDIR)/target/linux/sunxi/dts/sun6i-a31s-sina31s.dts || "
+        "{ echo '!!! cpp our DTS failed' >&2; exit 1; }; "
+        "$(LINUX_DIR)/scripts/dtc/dtc -O dtb "
+        "-i$(TOPDIR)/target/linux/sunxi/dts "
+        "-o $(KDIR)/image-sun6i-a31s-sina31s.dtb "
+        "$(KDIR)/image-sun6i-a31s-sina31s.dtb.tmp || "
+        "{ echo '!!! dtc our DTS failed' >&2; exit 1; }; "
+        "rm -f $(KDIR)/image-sun6i-a31s-sina31s.dtb.tmp\n"
         "\t[ -f \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" ] || "
         "{ echo '!!! new dtb not found for rootfs' >&2; exit 1; }; "
         "dtc -I dtb -O dts \"$(KDIR)/image-sun6i-a31s-sina31s.dtb\" > /tmp/a31s-dtb-check.dts || "
