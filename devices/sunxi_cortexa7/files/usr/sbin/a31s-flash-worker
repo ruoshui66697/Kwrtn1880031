@@ -1,0 +1,65 @@
+#!/bin/sh
+# a31s-flash-worker -- detached background runner for the "NAND 刷写" page.
+# Invoked by /usr/libexec/rpcd/a31s-flash with setsid; never blocks rpcd.
+#
+# It runs exactly one of the two existing, already verified scripts by an
+# absolute literal path, redirects all output to /tmp/a31s-flash.log, and
+# records state in /tmp/a31s-flash.status for the frontend to poll.
+#
+# It never reboots, never retries, never re-erases, never kills a write.
+
+set -u
+umask 077
+
+ACT="${1:-}"
+STATUS=/tmp/a31s-flash.status
+LOG=/tmp/a31s-flash.log
+LOCK=/tmp/a31s-flash.lock
+TIMEOUT=600
+
+write_status() {
+	printf 'ACTION=%s\nRUNNING=%s\nRESULT=%s\nRC=%s\nSTART=%s\nEND=%s\nTIMEOUT=%s\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$STATUS"
+	chmod 600 "$STATUS"
+}
+
+case "$ACT" in
+	firmware) CMD=/sbin/install-to-nand ;;
+	dtb)      CMD=/sbin/flash-dtb-to-nand ;;
+	*)        echo "worker: unknown action '$ACT'" >&2; exit 1 ;;
+esac
+
+exec 9>"$LOCK"
+flock -n 9 || { echo "worker: lock busy" >&2; exit 1; }
+chmod 600 "$LOCK" 2>/dev/null || :
+
+: > "$LOG"
+chmod 600 "$LOG"
+
+START=$(date +%s 2>/dev/null || echo 0)
+write_status "$ACT" 1 "" -1 "$START" 0 0
+
+# Timeout marker ONLY: flag the state, never kill an in-flight write.
+(
+	sleep "$TIMEOUT" 2>/dev/null
+	[ -f "$STATUS" ] || exit 0
+	. "$STATUS"
+	[ "${RUNNING:-0}" = "1" ] || exit 0
+	sed -i 's/^TIMEOUT=.*/TIMEOUT=1/' "$STATUS" 2>/dev/null || :
+) &
+TPID=$!
+
+"$CMD" > "$LOG" 2>&1
+RC=$?
+
+kill "$TPID" 2>/dev/null || :
+END=$(date +%s 2>/dev/null || echo 0)
+
+TMO=0
+[ -f "$STATUS" ] && . "$STATUS" && TMO=${TIMEOUT:-0}
+
+if [ "$RC" = "0" ]; then RESULT=ok; else RESULT=fail; fi
+write_status "$ACT" 0 "$RESULT" "$RC" "$START" "$END" "$TMO"
+
+sync 2>/dev/null || :
+exit 0
