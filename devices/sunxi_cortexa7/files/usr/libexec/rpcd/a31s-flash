@@ -167,9 +167,9 @@ stage_of() {
 		if ($0 ~ /install-to-nand: payload /)        { s="payload";      i=1 }
 		if ($0 ~ /install-to-nand: writing /)        { s="write_kernel"; i=2 }
 		if ($0 ~ /blank, ubiformat/)                 { s="ubiformat";    i=3 }
-		if ($0 ~ /force factory reset/)              { s="factory_reset";i=3 }
-		if ($0 ~ /old data volume\(s\) dropped/)     { s="drop_volumes"; i=4 }
-		if ($0 ~ /ubimkvol failed/)                  { s="mkvol";        i=5 }
+		if ($0 ~ /full ubiformat/)                   { s="ubiformat";    i=3 }
+		if ($0 ~ /data is factory-clean/)            { s="factory_clean";i=4 }
+		if ($0 ~ /creating rootfs_data volume/)      { s="mkvol";        i=5 }
 		if ($0 ~ /install-to-nand: DONE/)            { s="done";         i=6 }
 	}
 	act=="dtb" {
