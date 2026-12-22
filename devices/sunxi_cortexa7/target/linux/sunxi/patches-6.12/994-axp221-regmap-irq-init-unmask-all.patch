@@ -1,0 +1,52 @@
+--- a/drivers/base/regmap/regmap-irq.c
++++ b/drivers/base/regmap/regmap-irq.c
+@@ -783,7 +783,7 @@
+ 
+ 	/* Mask all the interrupts by default */
+ 	for (i = 0; i < chip->num_regs; i++) {
+-		d->mask_buf[i] = d->mask_buf_def[i];
++		d->mask_buf[i] = chip->init_unmask_all ? 0 : d->mask_buf_def[i];
+ 
+ 		if (chip->handle_mask_sync) {
+ 			ret = chip->handle_mask_sync(i, d->mask_buf_def[i],
+@@ -807,6 +807,20 @@
+ 
+ 		if (chip->unmask_base && !chip->handle_mask_sync) {
+ 			reg = d->get_irq_reg(d, chip->unmask_base, i);
++			if (chip->init_unmask_all) {
++				/*
++				 * Write the whole byte: regmap_update_bits()
++				 * below only touches the bits described in
++				 * mask_buf_def, leaving reserved bits alone.
++				 */
++				ret = regmap_write(d->map, reg, 0xff);
++				if (ret) {
++					dev_err(map->dev,
++						"Failed to unmask all in 0x%x: %d\n",
++						reg, ret);
++					goto err_alloc;
++				}
++			}
+ 			ret = regmap_update_bits(d->map, reg,
+ 					d->mask_buf_def[i], ~d->mask_buf[i]);
+ 			if (ret) {
+--- a/include/linux/regmap.h
++++ b/include/linux/regmap.h
+@@ -1624,6 +1624,7 @@
+ 	const unsigned int *config_base;
+ 	unsigned int irq_reg_stride;
+ 	unsigned int init_ack_masked:1;
++	unsigned int init_unmask_all:1;
+ 	unsigned int mask_unmask_non_inverted:1;
+ 	unsigned int use_ack:1;
+ 	unsigned int ack_invert:1;
+--- a/drivers/mfd/axp20x.c
++++ b/drivers/mfd/axp20x.c
+@@ -833,6 +833,7 @@
+ 	.ack_base		= AXP20X_IRQ1_STATE,
+ 	.unmask_base		= AXP20X_IRQ1_EN,
+ 	.init_ack_masked	= true,
++	.init_unmask_all	= true,
+ 	.irqs			= axp22x_regmap_irqs,
+ 	.num_irqs		= ARRAY_SIZE(axp22x_regmap_irqs),
+ 	.num_regs		= 5,
