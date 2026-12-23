@@ -3,52 +3,23 @@
 #   hook: preinit_essential（/sys 已挂、procd 与 LED 服务都还没起来）
 #   SD/USB 与 NAND 两种启动形态都生效，不做形态判断。
 #
-# 两件事：
-#   1) CPU 调频：ondemand + 864000/864000，锁在 864 单档（排查用）。
-#      每次启动都无条件重设一遍，软重启后也接管。
-#      排查背景：频率电压对照表出现 480→1.0V / 720→1.1V / 864→1.2V
-#      三档时，热切后网口数据灯反复通断、最终 ping 不通；把可选范围
-#      收成单档，就不走「低→中→高」那条连续升压的阶梯，用来分清是
-#      跨档改压缺等稳握手，还是升档先后次序的窗口。
-#      排查完把下面两行改回 480000/864000（并同步改回本节注释）即可。
-#   2) 状态灯：内核默认 heartbeat 快闪保留开头那几下，这里切成
-#      timer 1000/1000（亮 1 秒 / 灭 1 秒，2 秒慢闪）当「启动中」；
-#      收尾由用户态 LED 服务读 /etc/config/system 里你设的值覆盖掉。
+# 只做一件事：
+#   状态灯：内核默认 heartbeat 快闪保留开头那几下，这里切成
+#   timer 1000/1000（亮 1 秒 / 灭 1 秒，2 秒慢闪）当「启动中」；
+#   收尾由用户态 LED 服务读 /etc/config/system 里你设的值覆盖掉。
 #
-# 不做：不碰 DTS、不碰 U-Boot/ENV、不预绑任何网络、不写 uci 配置。
-# 任何一步节点没就绪就静默跳过，绝不阻断启动。
+# 不做：不碰 CPU 调频（不写 policy0 的 min/max/governor，不做任何
+#       频率或电压操作）、不碰 DTS、不碰 U-Boot/ENV、不预绑任何网络、
+#       不写 uci 配置。调频一律由 /etc/config/cpufreq 与 S15 cpufreq
+#       服务按设备里已保存的配置接管，每次重启都读用户自己的设定。
+#       任何一步节点没就绪就静默跳过，绝不阻断启动。
 # 本文件放在 files/lib/preinit/ 下，构建时自动进固件，是被 source 的，
 # 不需要执行位、不需要改 diy.sh。
 
 boot_defaults() {
-    local p led n l
+    local led n l
 
-    # ---- 1) CPU 调频 -------------------------------------------------
-    # 顺序要紧：先把 min 抬到 864，再把 max 收到 864。若当前
-    # performance 把 min/max 都顶在 1008000，先写 max=864000 会因
-    # min>max 被拒；先动 min 就不会出现这个窗口。
-    p=""
-    for n in 1 2 3; do
-        [ -d /sys/devices/system/cpu/cpufreq/policy0 ] && {
-            p=/sys/devices/system/cpu/cpufreq/policy0; break; }
-        [ -d /sys/devices/system/cpu/cpu0/cpufreq ] && {
-            p=/sys/devices/system/cpu/cpu0/cpufreq; break; }
-        sleep 1
-    done
-    [ -n "$p" ] || return 0
-
-    [ -w "$p/scaling_min_freq" ] && echo 864000 > "$p/scaling_min_freq"
-    [ -w "$p/scaling_max_freq" ] && echo 864000 > "$p/scaling_max_freq"
-
-    # governor 只在内核真编了 ondemand 时写；没编就只保留限频，不报错
-    if [ -r "$p/scaling_available_governors" ] && \
-       grep -qw ondemand "$p/scaling_available_governors" && \
-       [ -w "$p/scaling_governor" ]; then
-        echo ondemand > "$p/scaling_governor"
-    fi
-    # 故意不写 scaling_setspeed：min=max 后只剩 864 一档，ondemand 不会跨档
-
-    # ---- 2) 状态灯：快闪 -> 2 秒慢闪 --------------------------------
+    # ---- 状态灯：快闪 -> 2 秒慢闪 --------------------------------
     led=""
     for n in 1 2 3; do
         [ -e /sys/class/leds/blue:status/trigger ] && {
