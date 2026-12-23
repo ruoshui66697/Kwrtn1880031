@@ -1405,8 +1405,8 @@
  *
  *  【风险与回退】
  *    本固件走 kexec 热切，启动失败则断电重启回原链（NAND 只读）。
- *    若编译报 "undefined label r_intc"，删掉下面 interrupt-parent /
- *    interrupts 两行即可，不影响读电压。
+ *    本版已按此说明删除 pmic@68 的 interrupt-parent / interrupts 两行，
+ *    PMIC 无 IRQ 线；不影响读电压。
  * ============================================================ */
 &p2wi {
     status = "okay";
@@ -1414,14 +1414,12 @@
     axp221: pmic@68 {
         compatible = "x-powers,axp221";
         reg = <0x68>;
-        interrupt-parent = <&r_intc>;
-        interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
 
         regulators {
             x-powers,dcdc-freq = <3000>;
 
             /* 唯一保留的一路：CPU 核压 dcdc3 / vdd-cpu。
-             * 中断已保留在 pmic@68 上（GIC_SPI 32 LEVEL_LOW）。
+             * 中断两行已删除：pmic@68 无 IRQ 线，axp20x 只挂 regulator 子设备。
              * 其余 15 路 regulator 全部删除——这是热切成功版 DTB 的结构。 */
             reg_dcdc3: dcdc3 {
                 regulator-name = "vdd-cpu";
