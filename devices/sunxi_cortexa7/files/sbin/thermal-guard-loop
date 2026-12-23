@@ -11,6 +11,8 @@
 #
 # 形态：procd 服务（S90）里跑 5s 循环，常驻轻量；不用 cron、不是内核补丁、
 #   不改驱动、不改设备树、不动 U-Boot、不做偏置、不补 cooling-device 映射。
+#   日志：只在开机就绪、状态切换、模板动作、异常/关机时各打一条；
+#   不写每分钟一条的温度心跳，避免把环形缓冲刷满。
 #
 # 唯一一份配置：三件套全部写进 /etc/config/cpufreq，由 cpufreq 服务
 #   （START=15 / USE_PROCD=1 / procd_add_reload_trigger "$NAME"）重写 sysfs。
@@ -33,7 +35,6 @@ COOL_NEED=3       # 3 x 5s
 ESC_NEED=12       # 12 x 5s = 60s
 WARMUP=3
 TICK=5
-HEARTBEAT=12      # 每 12 个周期（60s）一条心跳
 
 log() { logger -t thermal-guard "$*"; }
 
@@ -105,16 +106,12 @@ state=NORMAL
 hot=0
 cool=0
 esc=0
-ticks=0
 
 while :; do
   sleep "$TICK"
   t=$(read_temp) || continue
-  ticks=$((ticks + 1))
 
-  # 心跳节流：只在状态切换/升级动作/每分钟一条，别 5s 刷爆环形缓冲
-  [ $((ticks % HEARTBEAT)) -eq 0 ] && log "heartbeat state=$state temp=$t"
-
+  # 不打周期性心跳日志：状态切换、模板动作、异常与关机各留一条，便于追溯
   if [ "$state" = NORMAL ]; then
     if [ "$t" -ge "$HI" ]; then
       hot=$((hot + 1))
