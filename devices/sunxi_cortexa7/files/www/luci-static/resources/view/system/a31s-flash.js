@@ -133,7 +133,8 @@ return view.extend({
 	render(data) {
 		const pre = data[0] || {};
 		const st  = data[1] || {};
-		curNonce = st.nonce || pre.nonce || '';
+		// 一次性确认码只由 status 发；precheck 不发码，避免并发请求互相覆盖
+		curNonce = st.nonce || '';
 		busy = !!st.running;
 
 		const live = !!pre.live;
@@ -146,6 +147,10 @@ return view.extend({
 		root.appendChild(E('div', {
 			'style': 'background:#fff3f3;border:1px solid #e0b4b4;color:#a00;padding:10px;border-radius:4px;margin-bottom:12px;font-weight:bold'
 		}, _('危险操作：刷写期间切勿断电、切勿拔 U 盘、切勿刷新其它页面。失败时脚本不会自动重试或重擦，请按日志提示人工处理。')));
+
+		root.appendChild(E('div', {
+			'style': 'background:#fffbe6;border:1px solid #e8d9a0;color:#755;padding:8px 10px;border-radius:4px;margin-bottom:12px;font-size:13px'
+		}, _('同时刷 DTB 和固件：先刷 DTB，再刷固件；中途刷新或重进本页即可继续，不用重启；两个都刷完再断电重启。')));
 
 		root.appendChild(E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('启动形态与预检')),
@@ -214,6 +219,22 @@ return view.extend({
 			if (s.running) {
 				if (b1) b1.setAttribute('disabled', 'disabled');
 				if (b2) b2.setAttribute('disabled', 'disabled');
+			} else if (s.result === 'ok' || s.result === 'fail') {
+				// 任务结束：重新预检再放开按钮。刷完固件后 UBI0 已 attach，
+				// dtb 按钮必须保持禁用，避免"亮着但一点就被 UBI0 still attached 拒"。
+				L.resolveDefault(callPrecheck(), {}).then(function(p) {
+					let live = !!(p && p.live);
+					let f = document.getElementById('a31s-fw-btn');
+					let d = document.getElementById('a31s-dtb-btn');
+					if (f) {
+						if (live && p.fw_ok) f.removeAttribute('disabled');
+						else f.setAttribute('disabled', 'disabled');
+					}
+					if (d) {
+						if (live && p.dtb_ok) d.removeAttribute('disabled');
+						else d.setAttribute('disabled', 'disabled');
+					}
+				});
 			}
 		}
 
@@ -241,7 +262,14 @@ return view.extend({
 				function() {
 					L.resolveDefault(call(curNonce, 'FLASH'), {}).then(function(r) {
 						if (!r || !r.ok) {
-							ui.addNotification(_('提示'), E('p', {}, _('未能启动：') + ((r && r.err) || _('未知错误'))), 'error');
+							let why = _('未能启动：') + ((r && r.err) || _('未知错误')) + _('。请刷新本页后重试。');
+							let res = document.getElementById('a31s-result');
+							if (res) { res.style.color = '#c00'; res.textContent = why; }
+							ui.addNotification(_('提示'), E('p', {}, why), 'error');
+							// 被拒多半是确认码过期：顺手取回当前有效码，刷新页面也能直接重试
+							L.resolveDefault(callStatus(), {}).then(function(s) {
+								if (s && s.nonce) curNonce = s.nonce;
+							});
 							return;
 						}
 						curNonce = '';
@@ -264,7 +292,6 @@ return view.extend({
 
 		paint(st);
 		if (st.running) startPoll();
-		if (st.result === 'ok' || st.result === 'fail') paint(st);
 
 		return root;
 	}
