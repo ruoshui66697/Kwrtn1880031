@@ -1,0 +1,75 @@
+--- a/drivers/input/touchscreen/sun4i-ts.c
++++ b/drivers/input/touchscreen/sun4i-ts.c
+@@ -112,6 +112,8 @@
+ 	int temp_data;
+ 	int temp_offset;
+ 	int temp_step;
++	int temp_base_raw;	/* fixed boot baseline in raw ADC units, <0 = off */
++	int temp_ref_raw;	/* first raw sample used as delta reference */
+ };
+ 
+ static void sun4i_ts_irq_handle_input(struct sun4i_ts_data *ts, u32 reg_val)
+@@ -151,8 +153,23 @@
+ 
+ 	reg_val  = readl(ts->base + TP_INT_FIFOS);
+ 
+-	if (reg_val & TEMP_DATA_PENDING)
+-		ts->temp_data = readl(ts->base + TEMP_DATA);
++	if (reg_val & TEMP_DATA_PENDING) {
++		int raw = readl(ts->base + TEMP_DATA);
++
++		if (ts->temp_base_raw < 0) {
++			/* Unmodified behaviour for non-A31 variants */
++			ts->temp_data = raw;
++		} else {
++			/*
++			 * Drop the absolute zero point: the first sample only
++			 * anchors the delta, every later sample is reported as
++			 * fixed baseline + (raw - first raw).
++			 */
++			if (ts->temp_ref_raw < 0)
++				ts->temp_ref_raw = raw;
++			ts->temp_data = ts->temp_base_raw + raw - ts->temp_ref_raw;
++		}
++	}
+ 
+ 	if (ts->input)
+ 		sun4i_ts_irq_handle_input(ts, reg_val);
+@@ -183,7 +200,7 @@
+ 
+ static int sun4i_get_temp(const struct sun4i_ts_data *ts, int *temp)
+ {
+-	/* No temp_data until the first irq */
++	/* temp_data is pre-seeded with the fixed baseline, no -EAGAIN window */
+ 	if (ts->temp_data == -1)
+ 		return -EAGAIN;
+ 
+@@ -250,11 +267,18 @@
+ 
+ 	ts->dev = dev;
+ 	ts->ignore_fifo_data = true;
+-	ts->temp_data = -1;
++	ts->temp_ref_raw = -1;
++	ts->temp_base_raw = -1;
+ 	if (of_device_is_compatible(np, "allwinner,sun6i-a31-ts")) {
+ 		/* Allwinner SDK has temperature (C) = (value / 6) - 271 */
+ 		ts->temp_offset = 271000;
+ 		ts->temp_step = 167;
++		/*
++		 * Fixed boot baseline for this board: 40 C expressed in raw
++		 * ADC units, (40000 + 271000) / 167 = 1862.  Only the delta
++		 * from the first sample is reported afterwards.
++		 */
++		ts->temp_base_raw = 1862;
+ 	} else if (of_device_is_compatible(np, "allwinner,sun4i-a10-ts")) {
+ 		/*
+ 		 * The A10 temperature sensor has quite a wide spread, these
+@@ -280,6 +304,8 @@
+ 		ts->temp_step = 100;
+ 	}
+ 
++	ts->temp_data = ts->temp_base_raw > 0 ? ts->temp_base_raw : -1;
++
+ 	ts_attached = of_property_read_bool(np, "allwinner,ts-attached");
+ 	if (ts_attached) {
+ 		ts->input = devm_input_allocate_device(dev);
