@@ -29,33 +29,42 @@ err_out() { out "{\"ok\":false,\"err\":\"$1\"}"; }
 
 # ---------------------------------------------------------------- nonce ----
 # A nonce file is sourced only here and only ever written by this plugin.
+# 只有 status 发码（precheck 不碰 nonce 文件），并用同一把锁串行化
+# "读状态 -> 写文件" 与 "消费 -> 改 USED"，避免并发请求各写一个码、
+# 把页面手里那一份冲成过期码（点确认后静默不执行就是这么来的）。
 ensure_nonce() {
-	[ -f "$NONCEF" ] && . "$NONCEF"
-	NOW=$(date +%s 2>/dev/null || echo 0)
-	if [ "${USED:-1}" = "0" ] && [ -n "${NONCE:-}" ] && \
-	   [ $((NOW - ${TS:-0})) -ge 0 ] && [ $((NOW - ${TS:-0})) -lt "$NONCE_TTL" ]; then
-		printf '%s' "$NONCE"
-		return 0
-	fi
-	N=$(hexdump -n 16 -v -e '16/1 "%02x"' /dev/urandom 2>/dev/null)
-	[ -n "$N" ] || N="$(date +%s)$$"
-	printf 'NONCE=%s\nTS=%s\nUSED=0\n' "$N" "$NOW" > "$NONCEF"
-	chmod 600 "$NONCEF"
-	printf '%s' "$N"
+	(
+		flock 9
+		[ -f "$NONCEF" ] && . "$NONCEF"
+		NOW=$(date +%s 2>/dev/null || echo 0)
+		if [ "${USED:-1}" = "0" ] && [ -n "${NONCE:-}" ] && \
+		   [ $((NOW - ${TS:-0})) -ge 0 ] && [ $((NOW - ${TS:-0})) -lt "$NONCE_TTL" ]; then
+			printf '%s' "$NONCE"
+			exit 0
+		fi
+		N=$(hexdump -n 16 -v -e '16/1 "%02x"' /dev/urandom 2>/dev/null)
+		[ -n "$N" ] || N="$(date +%s)$$"
+		printf 'NONCE=%s\nTS=%s\nUSED=0\n' "$N" "$NOW" > "$NONCEF"
+		chmod 600 "$NONCEF"
+		printf '%s' "$N"
+	) 9>"$NONCEF.lock"
 }
 
 consume_nonce() {
 	GIVEN="$1"
 	[ -n "$GIVEN" ] || return 1
-	[ -f "$NONCEF" ] || return 1
-	unset NONCE TS USED
-	. "$NONCEF"
-	[ "${USED:-1}" = "0" ] || return 1
-	[ "$NONCE" = "$GIVEN" ] || return 1
-	NOW=$(date +%s 2>/dev/null || echo 0)
-	[ $((NOW - TS)) -ge 0 ] && [ $((NOW - TS)) -lt "$NONCE_TTL" ] || return 1
-	sed -i 's/^USED=.*/USED=1/' "$NONCEF"
-	return 0
+	(
+		flock 9
+		[ -f "$NONCEF" ] || exit 1
+		unset NONCE TS USED
+		. "$NONCEF"
+		[ "${USED:-1}" = "0" ] || exit 1
+		[ "${NONCE:-}" = "$GIVEN" ] || exit 1
+		NOW=$(date +%s 2>/dev/null || echo 0)
+		[ $((NOW - TS)) -ge 0 ] && [ $((NOW - TS)) -lt "$NONCE_TTL" ] || exit 1
+		sed -i 's/^USED=.*/USED=1/' "$NONCEF"
+		exit 0
+	) 9>"$NONCEF.lock"
 }
 
 # -------------------------------------------------------------- helpers ----
@@ -152,8 +161,9 @@ do_precheck() {
 	CHECKS="$CHECKS$(ck dtbfile "$DTBFILE" "$FDETAIL"),"
 	CHECKS="$CHECKS$(ck bootrw "$BOOTRW" 'fat writable')"
 
-	N="$(ensure_nonce)"
-	out "{\"ok\":true,\"live\":$LIVE,\"fw_ok\":$FWOK,\"dtb_ok\":$DTOK,\"nonce\":\"$N\",\"checks\":[$CHECKS]}"
+	# 不发 nonce：页面加载时 precheck 与 status 并发，若两边都写 nonce 文件，
+	# 谁最后写谁生效，页面可能拿着过期码。一次性确认码统一由 status 给。
+	out "{\"ok\":true,\"live\":$LIVE,\"fw_ok\":$FWOK,\"dtb_ok\":$DTOK,\"checks\":[$CHECKS]}"
 }
 
 # ---------------------------------------------------------------- status ----
