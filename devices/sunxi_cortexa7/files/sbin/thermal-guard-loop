@@ -18,18 +18,18 @@
 #   （START=15 / USE_PROCD=1 / procd_add_reload_trigger "$NAME"）重写 sysfs。
 #   本脚本【不直接写 scaling_* 节点】，只核，不符则显式 reload 兜底。
 #
-# 单位：thermal_zone0/temp 是毫摄氏度。80 度 = 80000，85 度 = 85000，
-#   75 度 = 75000，90 度 = 90000。别拿摄氏度直接比。
+# 单位：thermal_zone0/temp 是毫摄氏度。75 度 = 75000，80 度 = 80000，
+#   70 度 = 70000，85 度 = 85000。别拿摄氏度直接比。
 
 CFG=/etc/config/cpufreq
 ZONE=/sys/class/thermal/thermal_zone0/temp
 POL=/sys/devices/system/cpu/cpufreq/policy0
 SVC=/etc/init.d/cpufreq
 
-HI=80000          # 进入异常态（相对基线涨幅约 40 度，对应持续满载十余分钟）
-LO=75000          # 解除（滞回，避免反复开关）
-ESC=85000         # 升级判定
-CRIT=90000        # 任意一次命中直接兜底，不等窗口
+HI=75000          # 进入异常态（相对基线涨幅约 35 度，对应持续满载约 8~10 分钟）
+LO=70000          # 解除（滞回，避免反复开关）
+ESC=80000         # 升级判定
+CRIT=85000        # 任意一次命中直接兜底，不等窗口
 HOT_NEED=3        # 3 x 5s
 COOL_NEED=3       # 3 x 5s
 ESC_NEED=12       # 12 x 5s = 60s
@@ -119,7 +119,7 @@ while :; do
       hot=0
     fi
     if [ "$hot" -ge "$HOT_NEED" ]; then
-      log "MITIGATE: temp=$t >=80000 for $((HOT_NEED * TICK))s, load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+      log "MITIGATE: temp=$t >=75000 for $((HOT_NEED * TICK))s, load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
       if apply_template MITIGATED; then
         state=MITIGATED
       else
@@ -137,10 +137,10 @@ while :; do
     log "sysfs drift detected in MITIGATED, reloaded cpufreq service"
   fi
 
-  # 任意一次 >=90000 直接兜底，不等 60s（内核 critical 仍是 100000，
+  # 任意一次 >=85000 直接兜底，不等 60s（内核 critical 仍是 100000，
   # 本阀门先动手，这条主要为日志不丢）
   if [ "$t" -ge "$CRIT" ]; then
-    shutdown_now "temp>=90000"
+    shutdown_now "temp>=85000"
   fi
 
   if [ "$t" -ge "$ESC" ]; then
@@ -149,17 +149,17 @@ while :; do
     esc=0
   fi
   if [ "$esc" -ge "$ESC_NEED" ]; then
-    shutdown_now "temp>=85000 for 60s under MITIGATED"
+    shutdown_now "temp>=80000 for 60s under MITIGATED"
   fi
 
-  # 滞回解除：<=75 连续 3 个周期。只放开下限，不回 1008 性能模式
+  # 滞回解除：<=70 连续 3 个周期。只放开下限，不回 1008 性能模式
   if [ "$t" -le "$LO" ]; then
     cool=$((cool + 1))
   else
     cool=0
   fi
   if [ "$cool" -ge "$COOL_NEED" ]; then
-    log "RECOVER: temp=$t <=75000 for $((COOL_NEED * TICK))s, back to daily template"
+    log "RECOVER: temp=$t <=70000 for $((COOL_NEED * TICK))s, back to daily template"
     if apply_template NORMAL; then
       state=NORMAL
     else
